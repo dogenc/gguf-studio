@@ -88,7 +88,7 @@ Das fertige Programm liegt nach dem Build unter `target/release/gguf-studio` (un
 
 Jeder Push und jeder Pull Request läuft automatisch durch GitHub Actions: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release` und `cargo test --workspace` (siehe [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ein zweiter Job baut unter Windows die `gguf-studio.exe` und lädt sie als Artefakt `gguf-studio-windows-x86_64` hoch.
 
-Ein gepushter Tag `v*` startet [`.github/workflows/release.yml`](.github/workflows/release.yml): Der Workflow baut die Windows-EXE, packt sie mit Prüfsumme in eine ZIP und veröffentlicht sie als GitHub-Release mit automatisch erzeugten Notizen.
+Ein gepushter Tag `v*` oder ein Push auf einen `release/**`-Branch startet [`.github/workflows/release.yml`](.github/workflows/release.yml): Der Workflow baut die Windows-EXE, packt sie mit Prüfsumme in eine ZIP und veröffentlicht sie als GitHub-Release mit automatisch erzeugten Notizen. Bei einem Branch-Push kommt die Version aus `Cargo.toml`, und der Tag (`v0.2.0`) wird beim Anlegen des Releases gesetzt — ein Tag-Push von Hand ist also nicht nötig.
 
 ## Architektur
 

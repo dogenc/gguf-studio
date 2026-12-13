@@ -4,12 +4,16 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "release/**"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  PUSH_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
 jobs:
   windows-release:
@@ -40,7 +44,13 @@ jobs:
       - name: Pack EXE and checksum
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:PUSH_TAG
+          if (-not $tag) {
+            $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+            $version = ($meta.packages | Where-Object { $_.name -eq "gguf-studio" } | Select-Object -First 1).version
+            $tag = "v$version"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $version = $tag.TrimStart("v")
           $name = "gguf-studio-$version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
@@ -54,12 +64,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $version = $tag.TrimStart("v")
           $zip = "dist/gguf-studio-$version-windows-x86_64.zip"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $zip --clobber
           } else {
-            gh release create $tag $zip --title "GGUF Studio $version" --generate-notes --verify-tag
+            gh release create $tag $zip --title "GGUF Studio $version" --generate-notes --target $env:GITHUB_SHA
           }
