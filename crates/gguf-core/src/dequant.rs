@@ -180,8 +180,8 @@ fn decode_q2_k(block: &[u8], out: &mut Vec<f32>) {
             let sc1 = scales[is];
             let d1 = d * (sc1 & 0x0F) as f32;
             let m1 = dmin * (sc1 >> 4) as f32;
-            for l in 0..16 {
-                out.push(d1 * ((q[l] >> shift) & 0x03) as f32 - m1);
+            for &b in &q[..16] {
+                out.push(d1 * ((b >> shift) & 0x03) as f32 - m1);
             }
             let sc2 = scales[is + 1];
             let d2 = d * (sc2 & 0x0F) as f32;

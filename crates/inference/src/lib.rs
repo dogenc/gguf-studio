@@ -366,11 +366,11 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
         // sie als korrekter Key/Value-Kontext für den nächsten Layer dient.
         let last_pos = hidden_states.len() - 1;
         let mut attn_outs: Vec<Vec<f32>> = Vec::with_capacity(hidden_states.len());
-        for pos in 0..hidden_states.len() {
+        for (pos, q_row) in qs.iter().enumerate() {
             let mut attn_out = vec![0.0f32; n_head * head_dim];
             for hh in 0..n_head {
                 let kv_head = hh / group.max(1);
-                let q_h = &qs[pos][hh * head_dim..(hh + 1) * head_dim];
+                let q_h = &q_row[hh * head_dim..(hh + 1) * head_dim];
                 let mut scores: Vec<f32> = (0..=pos)
                     .map(|p| {
                         let k_h = &ks[p][kv_head * head_dim..(kv_head + 1) * head_dim];

@@ -29,7 +29,7 @@ pub fn analyze(file: &GgufFile) -> Vec<QuantStats> {
         e.total_elements += t.n_elements();
     }
     let mut v: Vec<_> = map.into_values().collect();
-    v.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    v.sort_by_key(|s| std::cmp::Reverse(s.total_bytes));
     v
 }
 
