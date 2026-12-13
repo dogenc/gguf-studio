@@ -3,9 +3,9 @@
 ![GGUF Studio](docs/screenshots/logo.png)
 
 **Eine native Rust-Desktop-IDE für GGUF-Modelle & Ollama.**
-GGUF-Dateien analysieren, Modelle vergleichen, Quantisierung verstehen, echte Forward-Passes durchrechnen — alles lokal, alles ohne die Datei jemals komplett in den RAM zu laden.
+GGUF-Dateien analysieren, Modelle vergleichen, Quantisierung verstehen, echte Forward-Passes durchrechnen — alles lokal, alles ohne die Datei jemals komplett in den RAM zu laden. Der Forward-Pass schätzt vorher den Speicherbedarf und bricht ab, bevor der RAM ausgeht.
 
-[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 [![egui](https://img.shields.io/badge/UI-egui%20%2B%20egui__dock-8A2BE2)](https://github.com/emilk/egui)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#build--start)
@@ -49,6 +49,9 @@ GGUF Studio beantwortet das, ohne die Kommandozeile zu bemühen oder Python-Skri
 - 🔡 **Tokenizer-Explorer** — alle Vokabeltokens mit ID, Byte-Hex-Darstellung, Typ, Special-Tokens (BOS/EOS/…), Suche
 - 🆚 **Modellvergleich** — zwei GGUF-Dateien gegenüberstellen: Header-, Metadaten-, Tensor- und Tokenizer-Diff, farblich markiert
 - 🧮 **Forward-Pass-Explorer** — rechnet Embedding + echte Transformer-Layer (RMSNorm, RoPE, GQA-Attention, SwiGLU-FFN) **mit den tatsächlichen Gewichten** durch und erklärt jeden Schritt in Klartext
+- 🧠 **RAM-Schutz im Forward-Pass** — schätzt den Speicherbedarf vor dem Lauf, zeigt den freien RAM an, bricht bei zu wenig RAM vor der ersten Allokation ab und entpackt die Gewichte zeilenweise statt als ganze Matrix
+- 🎯 **Exakte Quant-Dekoder** — Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, Q4_0, Q8_0 und F16/BF16 werden bit-genau nach dem llama.cpp-Layout entpackt; nicht unterstützte Typen lehnt der Forward-Pass mit einer klaren Meldung ab, statt falsche Werte zu liefern
+- 🖥️ **VRAM-Anzeige & Entladen** — die Modellbibliothek zeigt den belegten VRAM je Modell und entlädt ein Modell per Klick aus dem Speicher
 - 📡 **Live-Ausführungslog** — protokolliert bei jedem Forward-Pass-Lauf in Echtzeit JEDEN tatsächlichen Datei-Lesezugriff (welcher Tensor, welcher Offset, wie viele Bytes, warum) — unabhängig vom Eingabetext, mit abschließender Zusammenfassung und Log-Export als Textdatei
 - 🔬 **Hex-Viewer mit Editiermodus** — Offset-Navigation, Hex+ASCII, blockweises Laden, Copy-on-Write-Patches mit Auto-Backup vor dem Speichern
 - 📝 **Modelfile-Editor mit Lern-Sidebar** — Syntax-Highlighting, Validierung, Versionsverwaltung mit Wiederherstellung, direkter Rebuild über die Ollama-API, **plus eine erklärende Seitenleiste**, die jede Direktive (`FROM`, `SYSTEM`, `TEMPLATE`, …) und jeden `PARAMETER`-Wert (`temperature`, `top_p`, `num_ctx`, …) in Klartext erläutert — inklusive Einsteiger-Vorlage per Klick
@@ -71,10 +74,12 @@ cargo run --release -p gguf-studio
 ```
 
 **Voraussetzungen:**
-- Rust ≥ 1.75 (Edition 2021)
+- Rust ≥ 1.95 (Edition 2021; die Untergrenze kommt von `sysinfo` 0.39)
 - Optional, aber empfohlen: eine laufende [Ollama](https://ollama.com)-Instanz unter `http://127.0.0.1:11434` für die Modell-Bibliothek, den Chat-Test und den Modelfile-Rebuild
 
 Zum Öffnen einer GGUF-Datei: **Strg+O**, oder in der Modell-Bibliothek direkt auf **„Im GGUF Explorer öffnen“** bei einem Ollama-Modell klicken (löst den internen Blob-Pfad automatisch auf — Ollama speichert Modelle ohne `.gguf`-Endung).
+
+Das fertige Programm liegt nach dem Build unter `target/release/gguf-studio` (unter Windows: `gguf-studio.exe`). HTTPS läuft über `rustls`; es wird kein OpenSSL-Entwicklungspaket gebraucht.
 
 ## Architektur
 
@@ -93,16 +98,19 @@ crates/
                   Transformer-Layer mit den echten (dequantisierten) Gewichten
                   einer geladenen Datei durch — RMSNorm, RoPE, GQA-Attention,
                   SwiGLU-FFN, Softmax — inklusive Klartext-Erklärungen je Schritt.
+                  Exakte Dekoder (F16/BF16, Q2_K–Q8_K, Q4_0/Q8_0), zeilenweises
+                  Streaming pro Matrix und RAM-Budget mit Abbruch vor dem Lauf.
   app/            egui + egui_dock UI: Plugin-Registry für Panels, animierter
                   Splashscreen, Dark/Light Mode, Tastenkürzel, virtuelles
                   Scrolling überall, Tokio-Bridge (mpsc) für async → UI,
-                  Backup-Modul.
+                  Backup-Modul, RAM-Anzeige (sysinfo), VRAM-Anzeige + Entladen.
 ```
 
 ## Performance-Prinzipien
 
 - **Niemals** wird eine Modelldatei vollständig in den RAM geladen.
 - `memmap2`: das Betriebssystem lädt Pages on demand; alle Zugriffe sind Zero-Copy-Slices ins Mapping.
+- Der Forward-Pass schätzt den Speicherbedarf vor dem Lauf, bricht bei zu wenig freiem RAM ab und hält pro Matrix nur einen Zeilenpuffer im RAM.
 - UI-Listen (Metadaten, Tensoren, Hex, Tokens) rendern per `show_rows` ausschließlich sichtbare Zeilen — auch bei Millionen Einträgen bleibt die UI flüssig.
 - Parsing, Netzwerk-Calls und der Forward-Pass laufen auf Tokio-Workern (`spawn_blocking` für CPU-lastige Arbeit) — die UI blockiert nie.
 
@@ -110,9 +118,9 @@ crates/
 
 | Panel | Funktion |
 |---|---|
-| **Modell-Bibliothek** | Auto-Erkennung aller Ollama-Modelle inkl. Größe, Familie, Quantisierung; direktes Öffnen im GGUF Explorer |
+| **Modell-Bibliothek** | Auto-Erkennung aller Ollama-Modelle inkl. Größe, Familie, Quantisierung, belegtem VRAM je Modell und Gesamt-VRAM; direktes Öffnen im GGUF Explorer, Entladen aus dem VRAM per Klick |
 | **GGUF Explorer** | Header, Version, Architektur, alle KV-Metadaten, Filter |
-| **Tensor-Browser** | Name, dtype, Shape, Größe, Offset, Sprung in den Hex-Viewer; echte Wertevorschau (Dequantisierung F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q6_K u. a.) mit Min/Max/Mean/Std und Histogramm |
+| **Tensor-Browser** | Name, dtype, Shape, Größe, Offset, Sprung in den Hex-Viewer; echte Wertevorschau mit exakter Dequantisierung (F32/F16/BF16/F64, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K, Q4_0/Q8_0) mit Min/Max/Mean/Std und Histogramm |
 | **Quantisierung** | Kreisdiagramm der Speicherverteilung, Bits pro Gewicht, Kompressionsrate vs. F32, relative Genauigkeit/Geschwindigkeit je Typ, Bit-Layout-Diagramm eines einzelnen Blocks, Erklärtexte |
 | **Tokenizer** | Alle Tokens mit ID, Byte-Hex-Darstellung, Typ (Normal/Control/Byte/…), Score, Special-Token-Übersicht, Suche nach Text oder ID |
 | **Modellvergleich** | Zwei GGUF-Dateien gegenüberstellen: Header-, Metadaten-, Tensor- und Tokenizer-Diff, farblich markiert (geändert/nur A/nur B) |
@@ -137,10 +145,17 @@ Das Herzstück für alle, die verstehen wollen, *wie* ein LLM tatsächlich rechn
 
 Damit lässt sich die Frage *„woher weiß das Modell, wie es antworten muss“* konkret nachvollziehen: am Ende steht eine Wahrscheinlichkeitsverteilung über das gesamte Vokabular (die „Logits“), die das reine Ergebnis der trainierten Gewichte ist — kein Nachschlagen von Fakten, sondern das, was beim Training am häufigsten in ähnlichem Kontext vorkam.
 
+### RAM-Schutz: lieber abbrechen als abstürzen
+
+- **Schätzung vor dem Start** — aus Layerzahl, Tensorgrößen und Tokenzahl wird der Bedarf berechnet, mit 256 MiB Reserve und 30 % Aufschlag für den Allokator. Das Panel zeigt die Schätzung neben dem aktuell freien RAM.
+- **Abbruch vor der Allokation** — reicht der Speicher nicht, endet der Lauf mit einer klaren Meldung, bevor Speicher angefordert wird.
+- **Streaming statt Vollmatrix** — Gewichte werden zeilenweise aus dem Memory-Mapping entpackt und der Zeilenpuffer wiederverwendet. Jede Matrix wird nur einmal gelesen, auch wenn mehrere Tokens berechnet werden.
+- **Prompt-Grenze 4096 Zeichen** — sie hält Tokenzahl, Speicherbedarf und Laufzeit in einem Bereich, der auf normalen Rechnern funktioniert.
+
 **Bewusste Grenzen** (transparent im UI dokumentiert):
 - Nur 1–8 Layer werden gerechnet, nicht das komplette Modell (Performance)
 - Der Tokenizer ist ein vereinfachter Greedy-Longest-Match, kein vollständiger BPE-Encoder
-- Einige seltenere Quantisierungstypen nutzen noch eine grobe Näherung statt eines exakten Dekoders
+- Nicht exakt unterstützte Quantisierungstypen (z. B. Q4_1, Q5_0, Q5_1, Q8_1 und die IQ-Typen) lehnt der Forward-Pass mit einer Meldung ab, die die betroffenen Tensoren nennt
 
 ## Backups & Versionierung
 
@@ -153,8 +168,11 @@ Jedes Panel implementiert das `PanelPlugin`-Trait (`app/src/plugin.rs`) und wird
 
 ## Roadmap
 
+- [x] Exakte Dekoder für alle K-Quant-Typen (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K)
+- [x] RAM-Schutz im Forward-Pass (Schätzung, Abbruch, zeilenweises Streaming)
+- [x] VRAM-Anzeige und Entladen in der Modellbibliothek
 - [ ] Vollständiger BPE/SentencePiece-Tokenizer statt Greedy-Match
-- [ ] Exakte Dequantisierungs-Dekoder für alle IQ-/K-Quant-Typen
+- [ ] Exakte Dekoder für die IQ-Quant-Typen
 - [ ] Forward-Pass über das komplette Modell (alle Layer) mit Fortschrittsanzeige
 - [ ] Export von Modellvergleichen als Markdown/HTML-Report
 - [ ] Dynamisch ladbare Plugins (externe `.dll`/`.so`) über die bestehende Registry
@@ -166,7 +184,7 @@ Beiträge zu jedem dieser Punkte sind willkommen — siehe [Mitwirken](#mitwirke
 Issues und Pull Requests sind willkommen. Bevor du eine größere Änderung startest, leg gerne kurz ein Issue an, um die Richtung abzustimmen. Bitte:
 
 1. Fork erstellen, Feature-Branch anlegen
-2. `cargo fmt` und `cargo clippy --workspace` sauber halten
+2. `cargo clippy --workspace` und `cargo test --workspace` sauber halten; neue Dateien im Stil der Nachbardateien schreiben (das Projekt ist bewusst nicht rustfmt-formatiert)
 3. PR mit kurzer Beschreibung, was und warum
 
 ## Lizenz

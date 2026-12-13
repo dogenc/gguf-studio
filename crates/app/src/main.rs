@@ -3,6 +3,7 @@
 //! Tensor-Browser, Quant-Analyzer, Hex-Viewer, Modelfile-Editor, Chat/Test.
 
 mod backup;
+mod memory;
 mod panels;
 mod plugin;
 mod splash;

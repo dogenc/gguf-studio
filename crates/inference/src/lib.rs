@@ -107,14 +107,13 @@ fn load_and_trace<F: FnMut(ReadEvent)>(
     Ok(v)
 }
 
-fn load_shape_and_trace<F: FnMut(ReadEvent)>(
+fn trace_tensor<F: FnMut(ReadEvent)>(
     w: &Weights,
     name: &str,
     step_label: &str,
     reason: &str,
     on_event: &mut F,
-) -> Result<(Vec<f32>, Vec<u64>)> {
-    let v = w.load_with_shape(name)?;
+) -> Result<()> {
     if let Ok((file_offset, byte_len)) = w.file_range(name) {
         on_event(ReadEvent {
             step_label: step_label.to_string(),
@@ -124,7 +123,91 @@ fn load_shape_and_trace<F: FnMut(ReadEvent)>(
             reason: reason.to_string(),
         });
     }
-    Ok(v)
+    Ok(())
+}
+
+/// Vorab-Schätzung des Spitzen-RAM-Bedarfs eines Forward-Pass-Laufs.
+/// Die Layer-Puffer werden nacheinander wiederverwendet, deshalb hängt der
+/// Bedarf von Tokenzahl und Architektur ab, nicht von der Layer-Zahl.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct MemoryEstimate {
+    pub tokens: usize,
+    pub layers: u64,
+    /// Aktivierungen: Hidden States, Q/K/V, normierte Vektoren, Attention-
+    /// Scores, FFN-Zwischenwerte und Zeilenpuffer.
+    pub activations_bytes: u64,
+    /// Logits, Softmax-Kopie und Sortier-Index für die Top-Token.
+    pub logits_bytes: u64,
+    /// Reserve für Tokenizer, Allocator-Overhead und die Anwendung selbst.
+    pub reserve_bytes: u64,
+    /// Geprüfter Gesamtbedarf inklusive Reserve.
+    pub total_bytes: u64,
+}
+
+const MEMORY_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+const ALLOC_OVERHEAD: f64 = 1.30;
+
+/// Schätzt den RAM-Bedarf für `n_tokens` Tokens und `n_layers` Layer.
+pub fn estimate_memory(file: &GgufFile, n_tokens: usize, n_layers: u64) -> Result<MemoryEstimate> {
+    let cfg = ArchConfig::from_gguf(file)?;
+    Ok(estimate_for(&cfg, n_tokens, n_layers))
+}
+
+fn estimate_for(cfg: &ArchConfig, n_tokens: usize, n_layers: u64) -> MemoryEstimate {
+    let layers = n_layers.min(cfg.n_layer.max(1)).max(1);
+    let t = n_tokens.max(1) as u64;
+    let e = cfg.n_embd.max(1);
+    let nh = cfg.n_head.max(1);
+    let nkv = cfg.n_head_kv.clamp(1, nh);
+    let hd = cfg.head_dim.max(1);
+    let kv = nkv.saturating_mul(hd);
+    let nff = cfg.n_ff.max(1);
+    let nv = cfg.n_vocab.max(1);
+    let b = 4u64;
+
+    let hidden = t.saturating_mul(e).saturating_mul(b);
+    let qkv = t
+        .saturating_mul(nh.saturating_mul(hd).saturating_add(kv.saturating_mul(2)))
+        .saturating_mul(b);
+    // normed_all + normed2_all (nacheinander, hier gemeinsam gerechnet)
+    let normed = t.saturating_mul(e).saturating_mul(b).saturating_mul(2);
+    // gates + ups + activated für alle Positionen
+    let ffn = t.saturating_mul(nff).saturating_mul(b).saturating_mul(3);
+    let scores = t.saturating_mul(t).saturating_mul(b);
+    // Zeilenpuffer, ein Attention-Ausgabevektor, ffn_out, normed_final
+    let scratch = nff
+        .max(e)
+        .saturating_mul(b)
+        .saturating_mul(4)
+        .saturating_add(e.saturating_mul(b).saturating_mul(3));
+    let activations = hidden
+        .saturating_mul(3)
+        .saturating_add(qkv)
+        .saturating_add(normed)
+        .saturating_add(ffn)
+        .saturating_add(scores)
+        .saturating_add(scratch);
+    let logits = nv
+        .saturating_mul(b)
+        .saturating_mul(3)
+        .saturating_add(nv.saturating_mul(8));
+    let reserve = MEMORY_RESERVE_BYTES;
+    let total = (((activations as f64) * ALLOC_OVERHEAD) as u64)
+        .saturating_add(logits)
+        .saturating_add(reserve);
+
+    MemoryEstimate {
+        tokens: n_tokens,
+        layers,
+        activations_bytes: activations,
+        logits_bytes: logits,
+        reserve_bytes: reserve,
+        total_bytes: total,
+    }
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Führt Embedding + die ersten `n_layers` Transformer-Layer für die
@@ -133,10 +216,15 @@ fn load_shape_and_trace<F: FnMut(ReadEvent)>(
 /// Layer abdeckt) die finalen Logits über das Vokabular. `on_event` wird für
 /// JEDEN tatsächlichen Tensor-Lesezugriff aufgerufen (alle Layer, nicht nur
 /// Layer 0) — Grundlage für ein vollständiges Live-Log.
+///
+/// `max_bytes` ist das RAM-Budget (z. B. aktuell freier Systemspeicher). Liegt
+/// die Schätzung darüber, bricht der Lauf ab, **bevor** große Puffer
+/// allokiert werden.
 pub fn run_forward<F: FnMut(ReadEvent)>(
     file: &GgufFile,
     pieces: &[TokenizedPiece],
     n_layers: u64,
+    max_bytes: Option<u64>,
     mut on_event: F,
 ) -> Result<ForwardResult> {
     if pieces.is_empty() {
@@ -144,8 +232,20 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
     }
     let token_ids: Vec<u32> = pieces.iter().map(|p| p.id).collect();
     let cfg = ArchConfig::from_gguf(file)?;
+    let estimate = estimate_for(&cfg, pieces.len(), n_layers);
+    if let Some(limit) = max_bytes {
+        if estimate.total_bytes > limit {
+            return Err(anyhow!(
+                "Zu wenig freier RAM: Der Lauf braucht geschätzt {} (inkl. {} Reserve), \
+                 verfügbar sind {}. Schließe andere Programme oder senke die Layer-Zahl.",
+                fmt_mib(estimate.total_bytes),
+                fmt_mib(estimate.reserve_bytes),
+                fmt_mib(limit)
+            ));
+        }
+    }
     let w = Weights::new(file);
-    let n_layers = n_layers.min(cfg.n_layer).max(1);
+    let n_layers = estimate.layers;
 
     let embd_name = if w.has("token_embd.weight") { "token_embd.weight" } else { "tok_embeddings.weight" };
     if !w.has(embd_name) {
@@ -219,37 +319,33 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
 
     for layer in 0..n_layers {
         let ln = LayerNames::for_layer(layer);
-        let attn_norm_w = load_and_trace(&w, &ln.attn_norm, &format!("Layer {layer}: RMSNorm-Gewicht"), "Skalierungsvektor vor der Attention", &mut on_event)?;
-        let (wq, _) = load_shape_and_trace(&w, &ln.attn_q, &format!("Layer {layer}: Query-Projektion"), "Gewichtsmatrix für die Query-Vektoren", &mut on_event)?;
-        let (wk, _) = load_shape_and_trace(&w, &ln.attn_k, &format!("Layer {layer}: Key-Projektion"), "Gewichtsmatrix für die Key-Vektoren", &mut on_event)?;
-        let (wv, _) = load_shape_and_trace(&w, &ln.attn_v, &format!("Layer {layer}: Value-Projektion"), "Gewichtsmatrix für die Value-Vektoren", &mut on_event)?;
-        let (wo, _) = load_shape_and_trace(&w, &ln.attn_output, &format!("Layer {layer}: Attention-Ausgabeprojektion"), "Mischt die Attention-Heads zurück in die Modell-Dimension", &mut on_event)?;
-
         let n_embd = cfg.n_embd as usize;
         let kv_dim = n_head_kv * head_dim;
+        let attn_norm_w = load_and_trace(&w, &ln.attn_norm, &format!("Layer {layer}: RMSNorm-Gewicht"), "Skalierungsvektor vor der Attention", &mut on_event)?;
 
         // 1) Pre-Attention RMSNorm + Q/K/V-Projektion + RoPE für alle Positionen.
-        let mut qs = Vec::with_capacity(hidden_states.len());
-        let mut ks = Vec::with_capacity(hidden_states.len());
-        let mut vs = Vec::with_capacity(hidden_states.len());
-        let mut normed_last = Vec::new();
-        for (pos, h) in hidden_states.iter().enumerate() {
-            let normed = ops::rms_norm(h, &attn_norm_w, cfg.rms_eps);
-            if pos == hidden_states.len() - 1 {
-                normed_last = normed.clone();
-            }
-            let mut q = ops::mat_vec(&wq, n_embd, n_head * head_dim, &normed);
-            let mut k = ops::mat_vec(&wk, n_embd, kv_dim, &normed);
-            let v = ops::mat_vec(&wv, n_embd, kv_dim, &normed);
+        // Die Matrizen werden zeilenweise entpackt und einmal für alle
+        // Positionen verrechnet — nie vollständig als f32 im RAM.
+        let normed_all: Vec<Vec<f32>> = hidden_states
+            .iter()
+            .map(|h| ops::rms_norm(h, &attn_norm_w, cfg.rms_eps))
+            .collect();
+        let normed_last = normed_all.last().cloned().unwrap_or_default();
+        let mut qs = w.mat_vec_multi(&ln.attn_q, n_embd, n_head * head_dim, &normed_all)?;
+        let mut ks = w.mat_vec_multi(&ln.attn_k, n_embd, kv_dim, &normed_all)?;
+        let vs = w.mat_vec_multi(&ln.attn_v, n_embd, kv_dim, &normed_all)?;
+        trace_tensor(&w, &ln.attn_q, &format!("Layer {layer}: Query-Projektion"), "Gewichtsmatrix für die Query-Vektoren", &mut on_event)?;
+        trace_tensor(&w, &ln.attn_k, &format!("Layer {layer}: Key-Projektion"), "Gewichtsmatrix für die Key-Vektoren", &mut on_event)?;
+        trace_tensor(&w, &ln.attn_v, &format!("Layer {layer}: Value-Projektion"), "Gewichtsmatrix für die Value-Vektoren", &mut on_event)?;
+        for (pos, q) in qs.iter_mut().enumerate() {
             for hh in 0..n_head {
                 ops::rope_inplace(&mut q[hh * head_dim..(hh + 1) * head_dim], pos, head_dim, cfg.rope_theta);
             }
+        }
+        for (pos, k) in ks.iter_mut().enumerate() {
             for hh in 0..n_head_kv {
                 ops::rope_inplace(&mut k[hh * head_dim..(hh + 1) * head_dim], pos, head_dim, cfg.rope_theta);
             }
-            qs.push(q);
-            ks.push(k);
-            vs.push(v);
         }
 
         if layer == 0 {
@@ -269,8 +365,7 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
         // Position braucht ihren eigenen aktualisierten Hidden-State, damit
         // sie als korrekter Key/Value-Kontext für den nächsten Layer dient.
         let last_pos = hidden_states.len() - 1;
-        let mut after_attn_all: Vec<Vec<f32>> = Vec::with_capacity(hidden_states.len());
-        let mut after_attn_last_trace = Vec::new();
+        let mut attn_outs: Vec<Vec<f32>> = Vec::with_capacity(hidden_states.len());
         for pos in 0..hidden_states.len() {
             let mut attn_out = vec![0.0f32; n_head * head_dim];
             for hh in 0..n_head {
@@ -295,13 +390,21 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
                 }
                 attn_out[hh * head_dim..(hh + 1) * head_dim].copy_from_slice(&out_h);
             }
-            let attn_proj = ops::mat_vec(&wo, n_head * head_dim, n_embd, &attn_out);
-            let after_attn = ops::add(&hidden_states[pos], &attn_proj);
-            if layer == 0 && pos == last_pos {
-                after_attn_last_trace = after_attn.clone();
-            }
-            after_attn_all.push(after_attn);
+            attn_outs.push(attn_out);
         }
+        // Ausgabeprojektion einmal für alle Positionen, zeilenweise entpackt.
+        let attn_projs = w.mat_vec_multi(&ln.attn_output, n_head * head_dim, n_embd, &attn_outs)?;
+        trace_tensor(&w, &ln.attn_output, &format!("Layer {layer}: Attention-Ausgabeprojektion"), "Mischt die Attention-Heads zurück in die Modell-Dimension", &mut on_event)?;
+        let after_attn_all: Vec<Vec<f32>> = hidden_states
+            .iter()
+            .zip(attn_projs.iter())
+            .map(|(h, proj)| ops::add(h, proj))
+            .collect();
+        let after_attn_last_trace = if layer == 0 {
+            after_attn_all.last().cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         if layer == 0 {
             let refs = [&ln.attn_q, &ln.attn_k, &ln.attn_v, &ln.attn_output]
@@ -332,24 +435,30 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
 
         // 3) FFN (SwiGLU) mit Residual — ebenfalls für jede Position.
         let ffn_norm_w = load_and_trace(&w, &ln.ffn_norm, &format!("Layer {layer}: RMSNorm-Gewicht (FFN)"), "Skalierungsvektor vor dem Feed-Forward-Netz", &mut on_event)?;
-        let (w_gate, _) = load_shape_and_trace(&w, &ln.ffn_gate, &format!("Layer {layer}: FFN-Gate-Projektion"), "Gate-Gewichtsmatrix (SwiGLU)", &mut on_event)?;
-        let (w_up, _) = load_shape_and_trace(&w, &ln.ffn_up, &format!("Layer {layer}: FFN-Up-Projektion"), "Up-Gewichtsmatrix (SwiGLU)", &mut on_event)?;
-        let (w_down, _) = load_shape_and_trace(&w, &ln.ffn_down, &format!("Layer {layer}: FFN-Down-Projektion"), "Down-Gewichtsmatrix (zurück auf Modell-Dimension)", &mut on_event)?;
         let n_ff = cfg.n_ff as usize;
-
-        let mut after_ffn_last_trace = Vec::new();
-        for (pos, after_attn) in after_attn_all.iter().enumerate() {
-            let normed2 = ops::rms_norm(after_attn, &ffn_norm_w, cfg.rms_eps);
-            let gate = ops::mat_vec(&w_gate, n_embd, n_ff, &normed2);
-            let up = ops::mat_vec(&w_up, n_embd, n_ff, &normed2);
-            let activated = ops::swiglu(&gate, &up);
-            let ffn_out = ops::mat_vec(&w_down, n_ff, n_embd, &activated);
-            let after_ffn = ops::add(after_attn, &ffn_out);
-            if layer == 0 && pos == last_pos {
-                after_ffn_last_trace = after_ffn.clone();
-            }
-            hidden_states[pos] = after_ffn;
+        let normed2_all: Vec<Vec<f32>> = after_attn_all
+            .iter()
+            .map(|a| ops::rms_norm(a, &ffn_norm_w, cfg.rms_eps))
+            .collect();
+        let gates = w.mat_vec_multi(&ln.ffn_gate, n_embd, n_ff, &normed2_all)?;
+        let ups = w.mat_vec_multi(&ln.ffn_up, n_embd, n_ff, &normed2_all)?;
+        trace_tensor(&w, &ln.ffn_gate, &format!("Layer {layer}: FFN-Gate-Projektion"), "Gate-Gewichtsmatrix (SwiGLU)", &mut on_event)?;
+        trace_tensor(&w, &ln.ffn_up, &format!("Layer {layer}: FFN-Up-Projektion"), "Up-Gewichtsmatrix (SwiGLU)", &mut on_event)?;
+        let activated_all: Vec<Vec<f32>> = gates
+            .iter()
+            .zip(ups.iter())
+            .map(|(gate, up)| ops::swiglu(gate, up))
+            .collect();
+        let ffn_outs = w.mat_vec_multi(&ln.ffn_down, n_ff, n_embd, &activated_all)?;
+        trace_tensor(&w, &ln.ffn_down, &format!("Layer {layer}: FFN-Down-Projektion"), "Down-Gewichtsmatrix (zurück auf Modell-Dimension)", &mut on_event)?;
+        for (pos, ffn_out) in ffn_outs.iter().enumerate() {
+            hidden_states[pos] = ops::add(&after_attn_all[pos], ffn_out);
         }
+        let after_ffn_last_trace = if layer == 0 {
+            hidden_states.last().cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         if layer == 0 {
             let refs = [&ln.ffn_gate, &ln.ffn_up, &ln.ffn_down]
@@ -379,17 +488,22 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
     let out_name = if w.has("output.weight") { "output.weight" } else { embd_name };
     if w.has(out_norm_name) && w.has(out_name) {
         let final_norm_w = load_and_trace(&w, out_norm_name, "Output-RMSNorm", "Letzte Normalisierung vor der Vorhersage", &mut on_event)?;
-        let last_hidden = hidden_states.last().unwrap();
+        let last_hidden = hidden_states
+            .last()
+            .ok_or_else(|| anyhow!("Kein Hidden-State berechnet"))?;
         let normed_final = ops::rms_norm(last_hidden, &final_norm_w, cfg.rms_eps);
-        let (out_w, out_shape) = load_shape_and_trace(&w, out_name, "Output-Projektion", "Projiziert auf die volle Vokabulargröße", &mut on_event)?;
+        let out_t = w.tensor(out_name)?;
         let n_embd = cfg.n_embd as usize;
-        let n_vocab = (out_shape.iter().product::<u64>() / cfg.n_embd) as usize;
-        let logits = ops::mat_vec(&out_w, n_embd, n_vocab, &normed_final);
+        let n_vocab = (out_t.n_elements() / cfg.n_embd.max(1)) as usize;
+        // Nur eine Zeile der Ausgabematrix gleichzeitig entpacken.
+        let mut rows = w.mat_vec_multi(out_name, n_embd, n_vocab, std::slice::from_ref(&normed_final))?;
+        let logits = rows.pop().unwrap_or_default();
+        trace_tensor(&w, out_name, "Output-Projektion", "Projiziert auf die volle Vokabulargröße", &mut on_event)?;
 
         let mut probs = logits.clone();
         ops::softmax_inplace(&mut probs);
         let mut idx: Vec<usize> = (0..logits.len()).collect();
-        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         top_next_tokens = idx.into_iter().take(10)
             .map(|i| (i as u32, logits[i], probs[i]))
             .collect();
@@ -416,4 +530,34 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
     }
 
     Ok(ForwardResult { steps, attention, top_next_tokens })
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn cfg_8b() -> ArchConfig {
+        ArchConfig {
+            name: "llama".into(),
+            n_layer: 32,
+            n_embd: 4096,
+            n_head: 32,
+            n_head_kv: 8,
+            n_ff: 14336,
+            n_vocab: 128256,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            head_dim: 128,
+        }
+    }
+
+    #[test]
+    fn estimate_scales_with_tokens_and_respects_layer_cap() {
+        let small = estimate_for(&cfg_8b(), 10, 2);
+        let big = estimate_for(&cfg_8b(), 1000, 2);
+        assert_eq!(small.layers, 2);
+        assert_eq!(estimate_for(&cfg_8b(), 10, 999).layers, 32);
+        assert!(small.total_bytes > MEMORY_RESERVE_BYTES);
+        assert!(big.total_bytes > small.total_bytes);
+    }
 }

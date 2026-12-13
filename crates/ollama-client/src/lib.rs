@@ -29,6 +29,21 @@ pub struct ModelSummary {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct RunningModel {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub size: u64,
+    /// Belegter GPU-Speicher in Bytes (0 = nur CPU/RAM).
+    #[serde(default)]
+    pub size_vram: u64,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelDetails {
     #[serde(default)]
     pub format: String,
@@ -87,6 +102,16 @@ impl OllamaClient {
         #[derive(Deserialize)]
         struct Tags { models: Vec<ModelSummary> }
         let r: Tags = self.http.get(format!("{}/api/tags", self.base))
+            .send().await.context("Ollama nicht erreichbar")?
+            .error_for_status()?.json().await?;
+        Ok(r.models)
+    }
+
+    /// Aktuell geladene Modelle inklusive belegtem VRAM (`GET /api/ps`).
+    pub async fn running_models(&self) -> Result<Vec<RunningModel>> {
+        #[derive(Deserialize)]
+        struct Ps { models: Vec<RunningModel> }
+        let r: Ps = self.http.get(format!("{}/api/ps", self.base))
             .send().await.context("Ollama nicht erreichbar")?
             .error_for_status()?.json().await?;
         Ok(r.models)

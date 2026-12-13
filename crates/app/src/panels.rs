@@ -42,13 +42,22 @@ pub(crate) fn human_bytes(b: u64) -> String {
 }
 
 pub(crate) fn library(ui: &mut egui::Ui, s: &mut AppState) {
+    let vram_used: u64 = s.running.iter().map(|r| r.size_vram).sum();
     ui.horizontal(|ui| {
         ui.heading("Ollama-Modelle");
         if ui.button("⟳").clicked() { s.refresh_models(); }
+        ui.separator();
+        ui.label(RichText::new(format!("VRAM belegt: {}", human_bytes(vram_used))).strong());
+        ui.label(RichText::new(format!("{} geladen", s.running.len())).weak());
     });
     ui.separator();
     egui::ScrollArea::vertical().show(ui, |ui| {
         for m in s.models.clone() {
+            let loaded = s
+                .running
+                .iter()
+                .find(|r| r.name == m.name || r.model == m.name)
+                .cloned();
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&m.name).strong());
@@ -58,6 +67,22 @@ pub(crate) fn library(ui: &mut egui::Ui, s: &mut AppState) {
                     if !m.details.family.is_empty() { ui.label(format!("Familie: {}", m.details.family)); }
                     if !m.details.parameter_size.is_empty() { ui.label(format!("Params: {}", m.details.parameter_size)); }
                     if !m.details.quantization_level.is_empty() { ui.label(format!("Quant: {}", m.details.quantization_level)); }
+                });
+                ui.horizontal(|ui| {
+                    match &loaded {
+                        Some(r) if r.size_vram > 0 => {
+                            ui.label(RichText::new(format!("VRAM: {}", human_bytes(r.size_vram))).strong());
+                        }
+                        Some(_) => {
+                            ui.label(RichText::new("geladen (CPU/RAM)").weak());
+                        }
+                        None => {
+                            ui.label(RichText::new("nicht geladen").weak());
+                        }
+                    }
+                    if loaded.is_some() && ui.small_button("Aus VRAM entladen").clicked() {
+                        s.unload_model(&m.name);
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui.small_button("Im Chat testen").clicked() { s.chat_model = m.name.clone(); }
@@ -470,7 +495,7 @@ fn parameter_help(param: &str) -> &'static str {
     match param {
         "temperature" => "Steuert die Zufälligkeit der Wortwahl. Niedrig (z. B. 0.1) = das Modell \
             wählt fast immer das wahrscheinlichste nächste Wort → sehr vorhersehbare, 'trockene' \
-            Antworten. Hoch (z. B. 1.2) = auch unwahrschein­lichere Wörter kommen öfter zum Zug → \
+            Antworten. Hoch (z. B. 1.2) = auch unwahrscheinlichere Wörter kommen öfter zum Zug → \
             kreativere, aber auch fehleranfälligere Antworten. Standard meist 0.7-0.8.",
         "top_p" => "'Nucleus Sampling': das Modell wählt das nächste Wort nur aus der kleinsten \
             Gruppe von Kandidaten, deren Wahrscheinlichkeiten zusammen mindestens top_p ergeben \
@@ -898,6 +923,37 @@ pub(crate) fn forward_panel(ui: &mut egui::Ui, s: &mut AppState) {
             ui.label("Rechnet…");
         }
     });
+
+    // RAM-Schutz: Bedarf vor dem Start anzeigen und mit dem freien
+    // Systemspeicher vergleichen. Die Zeichenzahl ist die Obergrenze der
+    // Tokenzahl, deshalb ist die Schätzung bewusst konservativ.
+    if let Some(g) = &s.gguf {
+        let max_tokens = s.forward_prompt.chars().count().max(1);
+        if let Ok(est) = inference::estimate_memory(g, max_tokens, s.forward_n_layers) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!(
+                    "RAM-Schutz: max. {max_tokens} Tokens → ca. {} Bedarf (davon {} Reserve). \
+                     Gewichte werden zeilenweise entpackt, nie als ganze Matrix.",
+                    human_bytes(est.total_bytes),
+                    human_bytes(est.reserve_bytes),
+                )).weak().small());
+                match s.available_ram {
+                    Some(avail) if est.total_bytes <= avail => {
+                        ui.label(RichText::new(format!("Verfügbar: {}.", human_bytes(avail))).weak().small());
+                    }
+                    Some(avail) => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            format!("Verfügbar: {} — zu wenig, der Lauf wird abgelehnt.", human_bytes(avail)),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("Freier RAM nicht ermittelbar.").weak().small());
+                    }
+                }
+            });
+        }
+    }
 
     if let Some(err) = &s.forward_error {
         ui.colored_label(egui::Color32::LIGHT_RED, err);

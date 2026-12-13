@@ -6,11 +6,12 @@ use gguf_core::diff::ModelDiff;
 use gguf_core::{GgmlType, GgufFile};
 use hexview::HexSource;
 use inference::{ForwardResult, ReadEvent};
-use ollama_client::{ModelSummary, OllamaClient};
+use ollama_client::{ModelSummary, OllamaClient, RunningModel};
 use std::{path::PathBuf, sync::mpsc, sync::Arc, time::{Duration, Instant}};
 
 pub enum AsyncMsg {
     Models(anyhow::Result<Vec<ModelSummary>>),
+    Running(anyhow::Result<Vec<RunningModel>>),
     FileOpened(anyhow::Result<(Arc<GgufFile>, HexSource)>),
     CompareFileOpened(anyhow::Result<Arc<GgufFile>>),
     ChatToken(String),
@@ -27,6 +28,11 @@ pub struct AppState {
     pub ollama: OllamaClient,
 
     pub models: Vec<ModelSummary>,
+    pub running: Vec<RunningModel>,
+    /// Aktuell freier Systemspeicher in Bytes — Grundlage für den
+    /// RAM-Schutz des Forward-Pass-Explorers.
+    pub available_ram: Option<u64>,
+    ram_checked_at: Instant,
     pub gguf: Option<Arc<GgufFile>>,
     pub hex: Option<HexSource>,
     pub status: String,
@@ -95,6 +101,9 @@ impl AppState {
             rt, tx, rx,
             ollama: OllamaClient::local(),
             models: Vec::new(),
+            running: Vec::new(),
+            available_ram: crate::memory::available_bytes(),
+            ram_checked_at: Instant::now(),
             gguf: None,
             hex: None,
             status: "Bereit".into(),
@@ -150,7 +159,33 @@ impl AppState {
         let client = self.ollama.clone();
         self.status = "Lade Ollama-Modelle…".into();
         self.rt.spawn(async move {
-            let _ = tx.send(AsyncMsg::Models(client.list_models().await));
+            let models = client.list_models().await;
+            let _ = tx.send(AsyncMsg::Models(models));
+            match client.running_models().await {
+                Ok(r) => { let _ = tx.send(AsyncMsg::Running(Ok(r))); }
+                Err(e) => { let _ = tx.send(AsyncMsg::Running(Err(e))); }
+            }
+        });
+    }
+
+    /// Entlädt ein Modell aus dem VRAM (`keep_alive: 0`) und aktualisiert
+    /// anschließend die Liste der geladenen Modelle.
+    pub fn unload_model(&mut self, name: &str) {
+        let (tx, client) = (self.tx.clone(), self.ollama.clone());
+        let name = name.to_string();
+        self.status = format!("Entlade '{name}' aus dem VRAM…");
+        self.rt.spawn(async move {
+            match client.unload(&name).await {
+                Ok(()) => {
+                    let _ = tx.send(AsyncMsg::Status(format!("'{name}' entladen")));
+                    if let Ok(r) = client.running_models().await {
+                        let _ = tx.send(AsyncMsg::Running(Ok(r)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::Status(format!("Entladen fehlgeschlagen: {e}")));
+                }
+            }
         });
     }
 
@@ -256,6 +291,41 @@ impl AppState {
         if self.forward_running || self.forward_prompt.trim().is_empty() {
             return;
         }
+        let prompt = self.forward_prompt.clone();
+        let n_layers = self.forward_n_layers;
+
+        // RAM-Schutz: vor dem Tokenisieren und Allokieren prüfen. Die
+        // Zeichenzahl ist eine sichere Obergrenze für die Tokenzahl.
+        const MAX_PROMPT_CHARS: usize = 4096;
+        let max_tokens = prompt.chars().count().max(1);
+        if max_tokens > MAX_PROMPT_CHARS {
+            self.forward_error = Some(format!(
+                "Prompt zu lang für diesen Lern-Pass: {max_tokens} Zeichen (max. {MAX_PROMPT_CHARS}). \
+                 Kürze den Prompt — sonst bräuchten Tokenizer und Aktivierungen zu viel RAM."
+            ));
+            return;
+        }
+        match inference::estimate_memory(&g, max_tokens, n_layers) {
+            Ok(est) => {
+                if let Some(avail) = self.available_ram {
+                    if est.total_bytes > avail {
+                        self.forward_error = Some(format!(
+                            "Zu wenig freier RAM: geschätzt {} (inkl. {} Reserve), verfügbar sind {}. \
+                             Schließe andere Programme oder senke die Layer-Zahl.",
+                            crate::panels::human_bytes(est.total_bytes),
+                            crate::panels::human_bytes(est.reserve_bytes),
+                            crate::panels::human_bytes(avail),
+                        ));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                self.forward_error = Some(e.to_string());
+                return;
+            }
+        }
+
         self.forward_running = true;
         self.forward_result = None;
         self.forward_error = None;
@@ -265,8 +335,7 @@ impl AppState {
         self.forward_duration = None;
         let tx = self.tx.clone();
         let tx_events = self.tx.clone();
-        let prompt = self.forward_prompt.clone();
-        let n_layers = self.forward_n_layers;
+        let budget = self.available_ram;
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ForwardResult> {
                 let info = gguf_core::tokenizer::extract(&g)
@@ -278,7 +347,9 @@ impl AppState {
                 if pieces.is_empty() {
                     anyhow::bail!("Prompt konnte nicht tokenisiert werden");
                 }
-                inference::run_forward(&g, &pieces, n_layers, move |ev| {
+                // Vokabular-Strings nicht während des Laufs im RAM halten.
+                drop(info);
+                inference::run_forward(&g, &pieces, n_layers, budget, move |ev| {
                     let _ = tx_events.send(AsyncMsg::ForwardReadEvent(ev));
                 })
             })
@@ -354,6 +425,8 @@ impl AppState {
                     self.models = m;
                 }
                 AsyncMsg::Models(Err(e)) => self.status = format!("Ollama: {e}"),
+                AsyncMsg::Running(Ok(r)) => self.running = r,
+                AsyncMsg::Running(Err(_)) => self.running.clear(),
                 AsyncMsg::FileOpened(Ok((g, h))) => {
                     self.status = "Datei geladen".into();
                     self.gguf = Some(g);
@@ -390,6 +463,12 @@ impl AppState {
                 }
             }
             ctx.request_repaint();
+        }
+        if self.ram_checked_at.elapsed() >= std::time::Duration::from_secs(2) {
+            if let Some(avail) = crate::memory::available_bytes() {
+                self.available_ram = Some(avail);
+            }
+            self.ram_checked_at = Instant::now();
         }
         if self.chat_running || self.forward_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
