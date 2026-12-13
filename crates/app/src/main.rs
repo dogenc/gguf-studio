@@ -2,6 +2,9 @@
 //! Docking-UI (egui_dock) mit modularen Panels: Bibliothek, GGUF Explorer,
 //! Tensor-Browser, Quant-Analyzer, Hex-Viewer, Modelfile-Editor, Chat/Test.
 
+// Unter Windows kein zusätzliches Konsolenfenster im Release-Build.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod backup;
 mod memory;
 mod panels;

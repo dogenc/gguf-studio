@@ -66,6 +66,10 @@ GGUF Studio beantwortet das, ohne die Kommandozeile zu bemühen oder Python-Skri
 
 *Modell-Bibliothek (links) mit direktem Öffnen im GGUF Explorer, Tensor-Browser mit allen 434 Tensoren einer geladenen Datei, Quantisierungs-Analyzer mit Kreisdiagramm der Speicherverteilung und Bit-Layout-Diagramm eines Q4_K-Blocks, Hex-Viewer, Modelfile-Editor mit Erklär-Sidebar — alles gleichzeitig als frei anordenbare, dockbare Panels.*
 
+![Forward-Pass-Explorer mit RAM-Schätzung vor dem Start und den ersten berechneten Schritten](docs/screenshots/forward-pass.png)
+
+*Forward-Pass-Explorer mit echtem Lauf: Über dem Start steht die RAM-Schätzung mit der Reserve und dem verfügbaren Speicher. Darunter die berechneten Schritte mit Klartext-Erklärung und den ersten Werten — aufgenommen mit einer kleinen Stories-15M-Datei in Q4_0.*
+
 ## Build & Start
 
 ```bash
