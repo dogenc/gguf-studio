@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 const ALIGN: u64 = 32;
 const DTYPE_F32: u32 = 0;
 const DTYPE_Q4_0: u32 = 2;
+const DTYPE_Q5_0: u32 = 6;
 const EMBED: u64 = 8;
 const N_VOCAB: u64 = 4;
 const N_HEAD: u64 = 2;
@@ -144,12 +145,12 @@ fn open(path: &Path) -> GgufFile {
     GgufFile::open(path).expect("GGUF-Testdatei parsen")
 }
 
-/// Ein-Layer-Modell mit allen Tensoren, die ein vollständiger Forward-Pass
-/// liest (Embedding, Attention, FFN, Output-Projektion).
-fn tiny_model(label: &str) -> (TempGguf, GgufFile) {
+/// Alle Tensoren, die ein vollständiger Forward-Pass liest (Embedding,
+/// Attention, FFN, Output-Projektion) — in F32.
+fn tiny_tensors() -> Vec<TensorSpec> {
     let q_out = N_HEAD * HEAD_DIM;
     let kv_out = N_HEAD_KV * HEAD_DIM;
-    let tensors = vec![
+    vec![
         f32_spec("token_embd.weight", vec![EMBED, N_VOCAB]),
         f32_spec("blk.0.attn_norm.weight", vec![EMBED]),
         f32_spec("blk.0.attn_q.weight", vec![EMBED, q_out]),
@@ -162,8 +163,12 @@ fn tiny_model(label: &str) -> (TempGguf, GgufFile) {
         f32_spec("blk.0.ffn_down.weight", vec![N_FF, EMBED]),
         f32_spec("output_norm.weight", vec![EMBED]),
         f32_spec("output.weight", vec![EMBED, N_VOCAB]),
-    ];
-    let guard = write_gguf(label, llama_metadata(), tensors);
+    ]
+}
+
+/// Ein-Layer-Modell mit F32-Gewichten für alle Tensoren.
+fn tiny_model(label: &str) -> (TempGguf, GgufFile) {
+    let guard = write_gguf(label, llama_metadata(), tiny_tensors());
     let file = open(&guard.0);
     (guard, file)
 }
@@ -254,6 +259,46 @@ fn forward_pass_reports_row_reads() {
         assert!(logit.is_finite());
         assert!(*prob > 0.0);
     }
+}
+
+#[test]
+fn unsupported_tensor_type_fails_in_forward_pass() {
+    // Q5_0 hat 22 Bytes pro 32-Werte-Block. Der Typ hat keinen exakten
+    // Dekoder; der Forward-Pass muss ihn ablehnen, statt die Bytes falsch
+    // auszulegen und Zahlen zu liefern.
+    let mut tensors = tiny_tensors();
+    let idx = tensors
+        .iter()
+        .position(|t| t.name == "blk.0.attn_q.weight")
+        .expect("attn_q im Modell");
+    tensors[idx].dtype_id = DTYPE_Q5_0;
+    tensors[idx].data = vec![0u8; 2 * 22];
+
+    let guard = write_gguf("q5_0", llama_metadata(), tensors);
+    let file = open(&guard.0);
+    let pieces = two_pieces();
+    let estimate = estimate_memory(&file, pieces.len(), 1).expect("Schätzung");
+
+    let mut events = Vec::new();
+    let err = run_forward(&file, &pieces, 1, Some(estimate.total_bytes), |e| events.push(e))
+        .expect_err("Q5_0 im Forward-Pass muss abbrechen");
+    let msg = err.to_string();
+    assert!(msg.contains("Q5_0"), "Typ fehlt in der Meldung: {msg}");
+    assert!(
+        msg.contains("blk.0.attn_q.weight"),
+        "Tensor fehlt in der Meldung: {msg}"
+    );
+    assert!(
+        !msg.contains("Blockgröße"),
+        "Abbruch muss am Typ liegen, nicht an der Zeilenlänge: {msg}"
+    );
+
+    // Der Lauf liefert keinen Ergebnis-Tupel mit Zahlen, und kein Byte des
+    // nicht unterstützten Tensors wurde gelesen.
+    assert!(
+        !events.iter().any(|e| e.tensor_name == "blk.0.attn_q.weight"),
+        "Q5_0-Tensor darf nicht gelesen werden"
+    );
 }
 
 #[test]
