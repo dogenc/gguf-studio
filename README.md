@@ -10,6 +10,7 @@ GGUF-Dateien analysieren, Modelle vergleichen, Quantisierung verstehen, echte Fo
 [![egui](https://img.shields.io/badge/UI-egui%20%2B%20egui__dock-8A2BE2)](https://github.com/emilk/egui)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#build--start)
 [![Ollama](https://img.shields.io/badge/Ollama-kompatibel-black?logo=ollama)](https://ollama.com)
+[![CI](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml)
 
 </div>
 
@@ -80,6 +81,8 @@ cargo run --release -p gguf-studio
 Zum Öffnen einer GGUF-Datei: **Strg+O**, oder in der Modell-Bibliothek direkt auf **„Im GGUF Explorer öffnen“** bei einem Ollama-Modell klicken (löst den internen Blob-Pfad automatisch auf — Ollama speichert Modelle ohne `.gguf`-Endung).
 
 Das fertige Programm liegt nach dem Build unter `target/release/gguf-studio` (unter Windows: `gguf-studio.exe`). HTTPS läuft über `rustls`; es wird kein OpenSSL-Entwicklungspaket gebraucht.
+
+Jeder Push und jeder Pull Request läuft automatisch durch GitHub Actions: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release` und `cargo test --workspace` (siehe [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ## Architektur
 
@@ -184,7 +187,7 @@ Beiträge zu jedem dieser Punkte sind willkommen — siehe [Mitwirken](#mitwirke
 Issues und Pull Requests sind willkommen. Bevor du eine größere Änderung startest, leg gerne kurz ein Issue an, um die Richtung abzustimmen. Bitte:
 
 1. Fork erstellen, Feature-Branch anlegen
-2. `cargo clippy --workspace` und `cargo test --workspace` sauber halten; neue Dateien im Stil der Nachbardateien schreiben (das Projekt ist bewusst nicht rustfmt-formatiert)
+2. Die CI-Prüfungen lokal sauber halten: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, `cargo test --workspace`; neue Dateien im Stil der Nachbardateien schreiben (das Projekt ist bewusst nicht rustfmt-formatiert)
 3. PR mit kurzer Beschreibung, was und warum
 
 ## Lizenz
