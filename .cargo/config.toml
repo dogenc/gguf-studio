@@ -1,0 +1,5 @@
+# Unter Windows mit MSVC wird die C-Runtime statisch eingebunden. Die fertige
+# EXE braucht dadurch kein installiertes VC++-Redistributable (keine
+# VCRUNTIME140.dll) und startet auf einem frischen Windows ohne Zusatz-DLLs.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

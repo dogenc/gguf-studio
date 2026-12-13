@@ -21,6 +21,7 @@ GGUF-Dateien analysieren, Modelle vergleichen, Quantisierung verstehen, echte Fo
 - [Warum GGUF Studio?](#warum-gguf-studio)
 - [Features](#features)
 - [Screenshots](#screenshots)
+- [Download](#download)
 - [Build & Start](#build--start)
 - [Architektur](#architektur)
 - [Performance-Prinzipien](#performance-prinzipien)
@@ -69,6 +70,18 @@ GGUF Studio beantwortet das, ohne die Kommandozeile zu bemühen oder Python-Skri
 ![Forward-Pass-Explorer mit RAM-Schätzung vor dem Start und den ersten berechneten Schritten](docs/screenshots/forward-pass.png)
 
 *Forward-Pass-Explorer mit echtem Lauf: Über dem Start steht die RAM-Schätzung mit der Reserve und dem verfügbaren Speicher. Darunter die berechneten Schritte mit Klartext-Erklärung und den ersten Werten — aufgenommen mit einer kleinen Stories-15M-Datei in Q4_0.*
+
+## Download
+
+Fertige Windows-EXE (64 Bit): [Release v0.2.0](https://github.com/dogenc/gguf-studio/releases/tag/v0.2.0). Das Asset heißt `gguf-studio-0.2.0-windows-x86_64.zip` — herunterladen, entpacken, `gguf-studio.exe` starten. Weitere DLLs sind nicht nötig: Die C-Runtime steckt in der EXE.
+
+Im ZIP liegt eine `SHA256SUMS.txt`. Nach dem Entpacken im selben Ordner prüfen:
+
+```powershell
+Get-FileHash .\gguf-studio.exe -Algorithm SHA256
+```
+
+Der ausgegebene Hash muss mit dem Wert in `SHA256SUMS.txt` übereinstimmen.
 
 ## Build & Start
 
