@@ -6,6 +6,11 @@
 use anyhow::{anyhow, bail, Result};
 use gguf_core::{dequant, GgufFile, TensorInfo};
 
+/// Typen, die `dequant::dequantize_exact` vollständig entschlüsselt — Text
+/// für Fehlermeldungen.
+pub const SUPPORTED_TYPES: &str =
+    "F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, Q8_K";
+
 pub struct Weights<'a> {
     file: &'a GgufFile,
 }
@@ -103,8 +108,7 @@ impl<'a> Weights<'a> {
         if !dequant::has_exact_decoder(t.dtype) {
             bail!(
                 "Tensor '{name}' nutzt {:?}; dieser Typ wird im Forward-Pass noch nicht exakt \
-                 entpackt. Unterstützt: F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_K, Q5_K, \
-                 Q6_K, Q8_0, Q8_K.",
+                 entpackt. Unterstützt: {SUPPORTED_TYPES}.",
                 t.dtype
             );
         }

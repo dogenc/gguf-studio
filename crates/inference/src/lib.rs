@@ -26,9 +26,9 @@ pub mod ops;
 pub mod tokenize;
 pub mod weights;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use arch::ArchConfig;
-use gguf_core::GgufFile;
+use gguf_core::{dequant, GgufFile};
 use tokenize::TokenizedPiece;
 use weights::{LayerNames, Weights};
 
@@ -210,6 +210,71 @@ fn fmt_mib(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// Alle Tensoren in Lese-Reihenfolge, die ein Lauf mit `n_layers` Layern
+/// verwendet: Embedding, pro Layer die neun Gewichte, und die Ausgabe.
+fn planned_tensor_names(w: &Weights, n_layers: u64, embd_name: &str) -> Vec<String> {
+    let mut names: Vec<String> = vec![embd_name.to_string()];
+    for layer in 0..n_layers {
+        let ln = LayerNames::for_layer(layer);
+        for name in [
+            ln.attn_norm,
+            ln.attn_q,
+            ln.attn_k,
+            ln.attn_v,
+            ln.attn_output,
+            ln.ffn_norm,
+            ln.ffn_gate,
+            ln.ffn_up,
+            ln.ffn_down,
+        ] {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    // Die Ausgabe wird nur gelesen, wenn beide Tensoren vorhanden sind.
+    if w.has("output_norm.weight") {
+        let out_name = if w.has("output.weight") { "output.weight" } else { embd_name };
+        for name in ["output_norm.weight", out_name] {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Prüft **vor** dem ersten Lesezugriff die Datentypen aller Tensoren, die der
+/// Lauf verwenden wird. Nicht unterstützte Typen werden gesammelt und mit
+/// Name und Typ gemeldet, damit man das Problem vor dem Lauf sieht — statt
+/// erst mitten im Lauf, wenn schon Zahlen berechnet wurden.
+fn check_tensor_types(w: &Weights, n_layers: u64, embd_name: &str) -> Result<()> {
+    let mut bad: Vec<String> = Vec::new();
+    for name in planned_tensor_names(w, n_layers, embd_name) {
+        // Fehlende Tensoren meldet der Lauf an der Stelle, an der er sie
+        // braucht; hier geht es nur um die Typen der vorhandenen Tensoren.
+        if let Ok(t) = w.tensor(&name) {
+            if !dequant::has_exact_decoder(t.dtype) {
+                bad.push(format!("  - {name}: {:?}", t.dtype));
+            }
+        }
+    }
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let what = if bad.len() == 1 {
+        "1 Tensor hat".to_string()
+    } else {
+        format!("{} Tensoren haben", bad.len())
+    };
+    bail!(
+        "Forward-Pass nicht gestartet: {what} einen Typ ohne exakten Dekoder — der Lauf \
+         würde sonst falsche Zahlen liefern:\n{}\nUnterstützt sind: {}.",
+        bad.join("\n"),
+        weights::SUPPORTED_TYPES
+    )
+}
+
 /// Führt Embedding + die ersten `n_layers` Transformer-Layer für die
 /// gegebene, bereits tokenisierte Eingabe aus. Liefert den Hidden-State der
 /// letzten Position nach jedem Layer als Trace sowie (falls `n_layers` alle
@@ -232,6 +297,15 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
     }
     let token_ids: Vec<u32> = pieces.iter().map(|p| p.id).collect();
     let cfg = ArchConfig::from_gguf(file)?;
+    let w = Weights::new(file);
+    let n_layers = n_layers.min(cfg.n_layer.max(1)).max(1);
+
+    let embd_name = if w.has("token_embd.weight") { "token_embd.weight" } else { "tok_embeddings.weight" };
+    if !w.has(embd_name) {
+        return Err(anyhow!("Kein Token-Embedding-Tensor gefunden (token_embd.weight)"));
+    }
+    check_tensor_types(&w, n_layers, embd_name)?;
+
     let estimate = estimate_for(&cfg, pieces.len(), n_layers);
     if let Some(limit) = max_bytes {
         if estimate.total_bytes > limit {
@@ -243,13 +317,6 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
                 fmt_mib(limit)
             ));
         }
-    }
-    let w = Weights::new(file);
-    let n_layers = estimate.layers;
-
-    let embd_name = if w.has("token_embd.weight") { "token_embd.weight" } else { "tok_embeddings.weight" };
-    if !w.has(embd_name) {
-        return Err(anyhow!("Kein Token-Embedding-Tensor gefunden (token_embd.weight)"));
     }
 
     let mut steps = Vec::new();

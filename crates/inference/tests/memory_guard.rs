@@ -1,8 +1,8 @@
 //! Sichert den Speicherschutz und den Streaming-Pfad der Forward-Pass-Engine
-//! ab: Der Lauf muss bei zu kleinem Budget abbrechen, **bevor** der erste
-//! Tensor gelesen wird, und Gewichtsmatrizen müssen zeilenweise entpackt
-//! werden, ohne dass sich das Ergebnis von einer vollständigen
-//! Dequantisierung unterscheidet.
+//! ab: Der Lauf muss bei zu kleinem Budget und bei nicht unterstützten
+//! Tensortypen abbrechen, **bevor** der erste Tensor gelesen wird, und
+//! Gewichtsmatrizen müssen zeilenweise entpackt werden, ohne dass sich das
+//! Ergebnis von einer vollständigen Dequantisierung unterscheidet.
 //!
 //! Die Tests bauen winzige GGUF-Dateien selbst (Llama-artige 1-Layer-
 //! Architektur, F32-Gewichte bzw. ein Q4_0-Tensor) und legen sie im
@@ -19,6 +19,7 @@ const ALIGN: u64 = 32;
 const DTYPE_F32: u32 = 0;
 const DTYPE_Q4_0: u32 = 2;
 const DTYPE_Q5_0: u32 = 6;
+const DTYPE_Q5_1: u32 = 7;
 const EMBED: u64 = 8;
 const N_VOCAB: u64 = 4;
 const N_HEAD: u64 = 2;
@@ -261,11 +262,18 @@ fn forward_pass_reports_row_reads() {
     }
 }
 
+/// Liefert die Meldungszeile, die `needle` nennt.
+fn message_line<'a>(msg: &'a str, needle: &str) -> &'a str {
+    msg.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("keine Zeile zu {needle} in: {msg}"))
+}
+
 #[test]
-fn unsupported_tensor_type_fails_in_forward_pass() {
-    // Q5_0 hat 22 Bytes pro 32-Werte-Block. Der Typ hat keinen exakten
-    // Dekoder; der Forward-Pass muss ihn ablehnen, statt die Bytes falsch
-    // auszulegen und Zahlen zu liefern.
+fn unsupported_type_stops_the_run_before_the_first_read() {
+    // Q5_0 hat 22 Bytes pro 32-Werte-Block und keinen exakten Dekoder. Der
+    // Forward-Pass muss ihn ablehnen, statt die Bytes falsch auszulegen und
+    // Zahlen zu liefern.
     let mut tensors = tiny_tensors();
     let idx = tensors
         .iter()
@@ -277,28 +285,52 @@ fn unsupported_tensor_type_fails_in_forward_pass() {
     let guard = write_gguf("q5_0", llama_metadata(), tensors);
     let file = open(&guard.0);
     let pieces = two_pieces();
-    let estimate = estimate_memory(&file, pieces.len(), 1).expect("Schätzung");
 
     let mut events = Vec::new();
-    let err = run_forward(&file, &pieces, 1, Some(estimate.total_bytes), |e| events.push(e))
+    let err = run_forward(&file, &pieces, 1, None, |e| events.push(e))
         .expect_err("Q5_0 im Forward-Pass muss abbrechen");
     let msg = err.to_string();
-    assert!(msg.contains("Q5_0"), "Typ fehlt in der Meldung: {msg}");
-    assert!(
-        msg.contains("blk.0.attn_q.weight"),
-        "Tensor fehlt in der Meldung: {msg}"
-    );
-    assert!(
-        !msg.contains("Blockgröße"),
-        "Abbruch muss am Typ liegen, nicht an der Zeilenlänge: {msg}"
-    );
 
-    // Der Lauf liefert keinen Ergebnis-Tupel mit Zahlen, und kein Byte des
-    // nicht unterstützten Tensors wurde gelesen.
+    // Der Abbruch kommt vor dem ersten Lesezugriff — es wurde nichts gerechnet.
+    assert!(events.is_empty(), "vor der Typ-Prüfung darf nichts gelesen werden: {msg}");
     assert!(
-        !events.iter().any(|e| e.tensor_name == "blk.0.attn_q.weight"),
-        "Q5_0-Tensor darf nicht gelesen werden"
+        msg.contains("nicht gestartet"),
+        "Meldung sagt nicht, dass der Lauf nicht startet: {msg}"
     );
+    assert!(
+        message_line(&msg, "blk.0.attn_q.weight").contains("Q5_0"),
+        "Name und Typ fehlen in der Meldung: {msg}"
+    );
+}
+
+#[test]
+fn unsupported_type_message_lists_every_affected_tensor() {
+    // Zwei verschiedene nicht unterstützte Typen: Q5_0 (2 Blöcke à 22 Bytes)
+    // und Q5_1 (4 Blöcke à 24 Bytes). Beide müssen in einer Meldung stehen.
+    let mut tensors = tiny_tensors();
+    let q = tensors.iter().position(|t| t.name == "blk.0.attn_q.weight").expect("attn_q");
+    tensors[q].dtype_id = DTYPE_Q5_0;
+    tensors[q].data = vec![0u8; 2 * 22];
+    let d = tensors.iter().position(|t| t.name == "blk.0.ffn_down.weight").expect("ffn_down");
+    tensors[d].dtype_id = DTYPE_Q5_1;
+    tensors[d].data = vec![0u8; 4 * 24];
+
+    let guard = write_gguf("q5_typen", llama_metadata(), tensors);
+    let file = open(&guard.0);
+
+    let mut events = 0usize;
+    let err = run_forward(&file, &two_pieces(), 1, None, |_| events += 1)
+        .expect_err("nicht unterstützte Typen müssen den Lauf stoppen");
+    let msg = err.to_string();
+
+    assert_eq!(events, 0, "kein Lesezugriff vor der Meldung: {msg}");
+    let listed: Vec<&str> = msg
+        .lines()
+        .filter(|l| l.trim_start().starts_with("- "))
+        .collect();
+    assert_eq!(listed.len(), 2, "beide Tensoren müssen gelistet sein: {msg}");
+    assert!(message_line(&msg, "blk.0.attn_q.weight").contains("Q5_0"), "{msg}");
+    assert!(message_line(&msg, "blk.0.ffn_down.weight").contains("Q5_1"), "{msg}");
 }
 
 #[test]
