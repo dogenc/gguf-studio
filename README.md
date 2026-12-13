@@ -86,7 +86,7 @@ Zum Öffnen einer GGUF-Datei: **Strg+O**, oder in der Modell-Bibliothek direkt a
 
 Das fertige Programm liegt nach dem Build unter `target/release/gguf-studio` (unter Windows: `gguf-studio.exe`). HTTPS läuft über `rustls`; es wird kein OpenSSL-Entwicklungspaket gebraucht.
 
-Jeder Push und jeder Pull Request läuft automatisch durch GitHub Actions: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release` und `cargo test --workspace` (siehe [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+Jeder Push und jeder Pull Request läuft automatisch durch GitHub Actions: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release` und `cargo test --workspace` (siehe [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Ein zweiter Job baut unter Windows die `gguf-studio.exe` und lädt sie als Artefakt `gguf-studio-windows-x86_64` hoch.
 
 ## Architektur
 
