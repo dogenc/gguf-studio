@@ -137,7 +137,7 @@ pub(crate) fn tensors(ui: &mut egui::Ui, s: &mut AppState) {
                 ui.monospace(human_bytes(t.size_bytes));
                 ui.monospace(format!("{:#x}", t.offset));
                 if ui.small_button("Hex").clicked() {
-                    s.hex_goto = format!("{:x}", g.data_offset + t.offset);
+                    s.jump_to_hex(g.data_offset + t.offset);
                 }
                 ui.end_row();
             }
@@ -378,9 +378,12 @@ pub(crate) fn hex(ui: &mut egui::Ui, s: &mut AppState) {
                 egui::Color32::YELLOW,
                 format!("{} ungespeicherte Änderung(en)", h.pending_change_count()),
             );
-            if ui.button("Speichern (mit Backup)").clicked() {
+            if ui.add_enabled(!s.labor.beschaeftigt() && !s.forward_running,egui::Button::new("Speichern (mit Backup)")).on_disabled_hover_text("Zuerst laufende Berechnung oder Tensorprüfung beenden.").clicked() {
                 new_status = Some(match h.commit(&backup::binary_backup_dir()) {
-                    Ok(Some(bak)) => format!("Gespeichert. Backup: {}", bak.display()),
+                    Ok(Some(bak)) => {
+                        s.labor=Default::default();
+                        format!("Gespeichert. Bei Headeränderungen Datei neu öffnen. Backup: {}", bak.display())
+                    },
                     Ok(None) => return,
                     Err(e) => format!("Speichern fehlgeschlagen: {e}"),
                 });
@@ -983,9 +986,7 @@ pub(crate) fn forward_panel(ui: &mut egui::Ui, s: &mut AppState) {
 pub(crate) fn forward_log_panel(ui: &mut egui::Ui, s: &mut AppState) {
     ui.heading("Live-Ausführungslog");
     ui.label(RichText::new(
-        "Jeder tatsächliche Datei-Lesezugriff während des letzten Forward-Pass-Laufs, in exakt \
-         der Reihenfolge, in der er stattgefunden hat — unabhängig davon, was du eingegeben hast. \
-         Das ist keine Simulation: jede Zeile entspricht einem echten mmap-Zugriff auf die Datei."
+        "Logische Tensorbereiche des Forward-Passes. Projektionen werden pro Matrix zusammengefasst. Das Betriebssystem verwaltet die physischen Lesezugriffe."
     ).weak().small());
     ui.separator();
 
@@ -997,8 +998,8 @@ pub(crate) fn forward_log_panel(ui: &mut egui::Ui, s: &mut AppState) {
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} Lesezugriffe", s.forward_log.len())).strong());
-        ui.label(format!("· {} gelesen", human_bytes(s.forward_log_bytes)));
+        ui.label(RichText::new(format!("{} Bereiche", s.forward_log.len())).strong());
+        ui.label(format!("· {} adressiert", human_bytes(s.forward_log_bytes)));
         if let Some(d) = s.forward_duration {
             ui.label(format!("· {:.1} ms", d.as_secs_f64() * 1000.0));
         }

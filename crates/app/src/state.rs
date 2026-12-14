@@ -26,6 +26,7 @@ pub struct AppState {
     rx: mpsc::Receiver<AsyncMsg>,
     pub ollama: OllamaClient,
 
+    pub labor:crate::labor::Labor,
     pub models: Vec<ModelSummary>,
     pub gguf: Option<Arc<GgufFile>>,
     pub hex: Option<HexSource>,
@@ -94,6 +95,7 @@ impl AppState {
         let mut s = Self {
             rt, tx, rx,
             ollama: OllamaClient::local(),
+            labor:Default::default(),
             models: Vec::new(),
             gguf: None,
             hex: None,
@@ -356,6 +358,7 @@ impl AppState {
                 AsyncMsg::Models(Err(e)) => self.status = format!("Ollama: {e}"),
                 AsyncMsg::FileOpened(Ok((g, h))) => {
                     self.status = "Datei geladen".into();
+                    self.labor=Default::default();
                     self.gguf = Some(g);
                     self.hex = Some(h);
                     self.selected_tensor = None;

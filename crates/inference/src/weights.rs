@@ -25,18 +25,17 @@ impl<'a> Weights<'a> {
     /// Lädt einen Tensor vollständig als f32-Vektor (dequantisiert).
     pub fn load(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.find(name)?;
+        anyhow::ensure!(t.shape.len()==1 && t.n_elements()<=16_777_216,"{name}: zu großer oder mehrdimensionaler Normvektor");
         let n = t.n_elements() as usize;
         let raw = self.file.tensor_bytes(t, 0, t.size_bytes as usize)?;
-        Ok(dequant::dequantize_full(t.dtype, raw, n))
+        let v=dequant::dequantize_full(t.dtype, raw, n);
+        anyhow::ensure!(v.len()==n,"{name}: Decoder für {:?} fehlt",t.dtype); Ok(v)
     }
 
-    /// Wie `load`, liefert zusätzlich die Shape (Rust-Reihenfolge: GGUF
-    /// speichert Shapes in umgekehrter (ne0 zuerst) Reihenfolge).
-    pub fn load_with_shape(&self, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
-        let t = self.find(name)?;
-        let n = t.n_elements() as usize;
-        let raw = self.file.tensor_bytes(t, 0, t.size_bytes as usize)?;
-        Ok((dequant::dequantize_full(t.dtype, raw, n), t.shape.clone()))
+    pub fn matrix(&self,name:&str) -> Result<Matrix<'_>> {
+        let t=self.find(name)?;
+        anyhow::ensure!(t.shape.len()==2,"{name}: zweidimensionale Matrix erwartet");
+        Ok(Matrix{file:self.file,t})
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -65,12 +64,32 @@ impl<'a> Weights<'a> {
     /// wichtig, da `token_embd.weight` bei großen Modellen mehrere hundert
     /// MB groß ist.
     pub fn embedding_row(&self, name: &str, row: u64, n_embd: u64) -> Result<Vec<f32>> {
-        let t = self.find(name)?;
-        let (block_n, block_bytes) = t.dtype.block_layout();
-        let row_bytes = (n_embd as usize).div_ceil(block_n) * block_bytes;
-        let offset = row as u64 * row_bytes as u64;
-        let raw = self.file.tensor_bytes(t, offset, row_bytes)?;
-        Ok(dequant::dequantize_full(t.dtype, raw, n_embd as usize))
+        let matrix=self.matrix(name)?;
+        anyhow::ensure!(matrix.t.shape[0]==n_embd,"Falsche Embedding-Breite");
+        matrix.row(row)
+    }
+}
+
+/// Die komprimierte Matrix verbleibt im Mapping. Pro Projektion wird
+/// höchstens eine Zeile in f32 entpackt.
+pub struct Matrix<'a> {
+    file:&'a GgufFile,
+    pub t:&'a TensorInfo,
+}
+impl Matrix<'_> {
+    pub fn row(&self, index:u64)->Result<Vec<f32>> {
+        let cols=self.t.shape[0] as usize;
+        let (bn,bb)=self.t.dtype.block_layout();
+        anyhow::ensure!(index < self.t.shape[1] && cols<=16_777_216 && cols%bn==0,"Ungültige Matrixzeile in {}",self.t.name);
+        let width=cols/bn*bb;
+        let raw=self.file.tensor_bytes(self.t,index*width as u64,width)?;
+        let v=dequant::dequantize_preview(self.t.dtype,raw,cols);
+        anyhow::ensure!(v.len()==cols,"{}: kein Gewichtsdecoder für {:?}",self.t.name,self.t.dtype);
+        Ok(v)
+    }
+    pub fn project(&self,cols:usize,rows:usize,x:&[f32])->Result<Vec<f32>> {
+        anyhow::ensure!(self.t.shape==[cols as u64,rows as u64] && x.len()==cols && rows<=16_777_216,"Unpassende Projektionsgröße für {}",self.t.name);
+        (0..rows).map(|i|Ok(crate::ops::dot(&self.row(i as u64)?,x))).collect()
     }
 }
 

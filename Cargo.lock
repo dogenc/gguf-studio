@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "gguf-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "gguf-studio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1767,7 +1767,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hexview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "inference"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gguf-core",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "ollama-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",

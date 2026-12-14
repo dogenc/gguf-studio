@@ -15,10 +15,10 @@
 //! Namensgebung (z. B. manche Encoder-Decoder- oder MoE-Architekturen)
 //! werden nicht erkannt und liefern einen Fehler statt falscher Zahlen.
 //!
-//! Jeder tatsächliche Datei-Lesezugriff (jeder dequantisierte Tensor, jede
+//! Jeder logische Tensorbereich (jede projizierte Matrix, jede
 //! Embedding-Zeile) wird zusätzlich über `on_event` als [`ReadEvent`]
-//! gemeldet — unabhängig vom Eingabetext, das ist eine 1:1-Aufzeichnung der
-//! echten Hex-Zugriffe, die der aufrufende Code live anzeigen oder als Log
+//! gemeldet — unabhängig vom Eingabetext, das ist eine Aufzeichnung der
+//! adressierten Bereiche, die der aufrufende Code live anzeigen oder als Log
 //! exportieren kann.
 
 pub mod arch;
@@ -107,14 +107,16 @@ fn load_and_trace<F: FnMut(ReadEvent)>(
     Ok(v)
 }
 
-fn load_shape_and_trace<F: FnMut(ReadEvent)>(
-    w: &Weights,
+fn load_shape_and_trace<'a,F: FnMut(ReadEvent)>(
+    w: &'a Weights,
     name: &str,
     step_label: &str,
     reason: &str,
     on_event: &mut F,
-) -> Result<(Vec<f32>, Vec<u64>)> {
-    let v = w.load_with_shape(name)?;
+) -> Result<(weights::Matrix<'a>, Vec<u64>)> {
+    let m = w.matrix(name)?;
+    let shape=m.t.shape.clone();
+    let v=(m,shape);
     if let Ok((file_offset, byte_len)) = w.file_range(name) {
         on_event(ReadEvent {
             step_label: step_label.to_string(),
@@ -238,9 +240,9 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
             if pos == hidden_states.len() - 1 {
                 normed_last = normed.clone();
             }
-            let mut q = ops::mat_vec(&wq, n_embd, n_head * head_dim, &normed);
-            let mut k = ops::mat_vec(&wk, n_embd, kv_dim, &normed);
-            let v = ops::mat_vec(&wv, n_embd, kv_dim, &normed);
+            let mut q = wq.project(n_embd, n_head * head_dim, &normed)?;
+            let mut k = wk.project(n_embd, kv_dim, &normed)?;
+            let v = wv.project(n_embd, kv_dim, &normed)?;
             for hh in 0..n_head {
                 ops::rope_inplace(&mut q[hh * head_dim..(hh + 1) * head_dim], pos, head_dim, cfg.rope_theta);
             }
@@ -295,7 +297,7 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
                 }
                 attn_out[hh * head_dim..(hh + 1) * head_dim].copy_from_slice(&out_h);
             }
-            let attn_proj = ops::mat_vec(&wo, n_head * head_dim, n_embd, &attn_out);
+            let attn_proj = wo.project(n_head * head_dim, n_embd, &attn_out)?;
             let after_attn = ops::add(&hidden_states[pos], &attn_proj);
             if layer == 0 && pos == last_pos {
                 after_attn_last_trace = after_attn.clone();
@@ -340,10 +342,10 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
         let mut after_ffn_last_trace = Vec::new();
         for (pos, after_attn) in after_attn_all.iter().enumerate() {
             let normed2 = ops::rms_norm(after_attn, &ffn_norm_w, cfg.rms_eps);
-            let gate = ops::mat_vec(&w_gate, n_embd, n_ff, &normed2);
-            let up = ops::mat_vec(&w_up, n_embd, n_ff, &normed2);
+            let gate = w_gate.project(n_embd, n_ff, &normed2)?;
+            let up = w_up.project(n_embd, n_ff, &normed2)?;
             let activated = ops::swiglu(&gate, &up);
-            let ffn_out = ops::mat_vec(&w_down, n_ff, n_embd, &activated);
+            let ffn_out = w_down.project(n_ff, n_embd, &activated)?;
             let after_ffn = ops::add(after_attn, &ffn_out);
             if layer == 0 && pos == last_pos {
                 after_ffn_last_trace = after_ffn.clone();
@@ -384,12 +386,12 @@ pub fn run_forward<F: FnMut(ReadEvent)>(
         let (out_w, out_shape) = load_shape_and_trace(&w, out_name, "Output-Projektion", "Projiziert auf die volle Vokabulargröße", &mut on_event)?;
         let n_embd = cfg.n_embd as usize;
         let n_vocab = (out_shape.iter().product::<u64>() / cfg.n_embd) as usize;
-        let logits = ops::mat_vec(&out_w, n_embd, n_vocab, &normed_final);
+        let logits = out_w.project(n_embd, n_vocab, &normed_final)?;
 
         let mut probs = logits.clone();
         ops::softmax_inplace(&mut probs);
         let mut idx: Vec<usize> = (0..logits.len()).collect();
-        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         top_next_tokens = idx.into_iter().take(10)
             .map(|i| (i as u32, logits[i], probs[i]))
             .collect();

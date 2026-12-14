@@ -65,15 +65,19 @@ fn decode_block(dtype: GgmlType, block: &[u8], out: &mut Vec<f32>) {
         Q8_0 => decode_q8_0(block, out),
         Q4K => decode_q4_k(block, out),
         Q6K => decode_q6_k(block, out),
-        // Andere K-/IQ-Quants: vereinfachte Rohbyte-Anzeige als normalisierte
-        // Approximation, bis dedizierte Dekoder ergänzt werden. Für die
-        // Mini-Inferenz führt das zu ungenauen (aber lauffähigen) Ergebnissen
-        // bei diesen selteneren Typen.
-        _ => {
-            for &b in block {
-                out.push((b as f32 - 128.0) / 128.0);
+        Q4_1 | Q5_0 | Q5_1 => {
+            let d = f16::from_le_bytes([block[0],block[1]]).to_f32();
+            let min = if dtype == Q5_0 {-16.0*d} else {f16::from_le_bytes([block[2],block[3]]).to_f32()};
+            let start = block.len()-16;
+            let high = if dtype == Q4_1 {0} else {u32::from_le_bytes(block[start-4..start].try_into().unwrap())};
+            for i in 0..32 {
+                let nibble = (block[start+i%16] >> (4*(i/16))) & 15;
+                out.push((nibble as u32 | (((high>>i)&1)<<4)) as f32 * d + min);
             }
         }
+        Q5K => decode_q4_k(block,out),
+        // Unbekannte Formate können als Hex, aber nicht als Gewichte gelesen werden.
+        _ => {}
     }
 }
 
@@ -85,6 +89,7 @@ fn decode_q6_k(block: &[u8], out: &mut Vec<f32>) {
     if block.len() < 210 {
         return;
     }
+    let base=out.len(); out.resize(base+256,0.0);
     let ql = &block[0..128];
     let qh = &block[128..192];
     let scales = &block[192..208];
@@ -101,10 +106,10 @@ fn decode_q6_k(block: &[u8], out: &mut Vec<f32>) {
             let q2 = (((ql_h[l + 32] & 0x0F) as i32) | (((qh_h[l] >> 2) & 0x03) as i32) << 4) - 32;
             let q3 = (((ql_h[l] >> 4) as i32) | (((qh_h[l] >> 4) & 0x03) as i32) << 4) - 32;
             let q4 = (((ql_h[l + 32] >> 4) as i32) | (((qh_h[l] >> 6) & 0x03) as i32) << 4) - 32;
-            out.push(d * sc_h[is] as i8 as f32 * q1 as f32);
-            out.push(d * sc_h[is + 2] as i8 as f32 * q2 as f32);
-            out.push(d * sc_h[is + 4] as i8 as f32 * q3 as f32);
-            out.push(d * sc_h[is + 6] as i8 as f32 * q4 as f32);
+            out[base+half*128+0+l] = d * sc_h[is] as i8 as f32 * q1 as f32;
+            out[base+half*128+32+l] = d * sc_h[is + 2] as i8 as f32 * q2 as f32;
+            out[base+half*128+64+l] = d * sc_h[is + 4] as i8 as f32 * q3 as f32;
+            out[base+half*128+96+l] = d * sc_h[is + 6] as i8 as f32 * q4 as f32;
         }
     }
 }
@@ -115,11 +120,8 @@ fn decode_q4_0(block: &[u8], out: &mut Vec<f32>) {
         return;
     }
     let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
-    for &byte in &block[2..18] {
-        let lo = (byte & 0x0F) as i32 - 8;
-        let hi = ((byte >> 4) & 0x0F) as i32 - 8;
-        out.push(lo as f32 * scale);
-        out.push(hi as f32 * scale);
+    for i in 0..32 {
+        out.push((((block[2+i%16] >> (4*(i/16))) & 15) as i32 - 8) as f32 * scale);
     }
 }
 
@@ -134,21 +136,21 @@ fn decode_q8_0(block: &[u8], out: &mut Vec<f32>) {
     }
 }
 
-/// Q4_K (vereinfacht): 2x f16 (d, dmin) + 12 Byte Sub-Skalen + 128 Byte
-/// gepackte 4-Bit-Werte über 256 Elemente. Nutzt die globale Skala je
-/// Sub-Block grob approximiert, ausreichend für eine Vorschau/Statistik.
+/// Q4_K und Q5_K teilen die gepackten 6-Bit-Skalen und Minima.
 fn decode_q4_k(block: &[u8], out: &mut Vec<f32>) {
-    if block.len() < 144 {
-        return;
-    }
     let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-    let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
-    let qs = &block[16..144];
-    for &byte in qs {
-        let lo = (byte & 0x0F) as f32;
-        let hi = ((byte >> 4) & 0x0F) as f32;
-        out.push(lo * d - dmin);
-        out.push(hi * d - dmin);
+    let min = f16::from_le_bytes([block[2], block[3]]).to_f32();
+    let s=&block[4..16];
+    let qs=&block[block.len()-128..];
+    for j in 0..8 {
+        let (sc,m)=if j<4 {(s[j]&63,s[j+4]&63)} else {
+            ((s[j+4]&15)|((s[j-4]>>6)<<4),(s[j+4]>>4)|((s[j]>>6)<<4))
+        };
+        for i in 0..32 {
+            let lo=(qs[32*(j/2)+i]>>(4*(j%2)))&15;
+            let high=if block.len()==176 {((block[16+i]>>j)&1)<<4} else {0};
+            out.push(d*sc as f32*(lo|high) as f32 - min*m as f32);
+        }
     }
 }
 
@@ -181,4 +183,28 @@ pub fn compute_stats(values: &[f32]) -> TensorStats {
     }
 
     TensorStats { count, min, max, mean, std_dev, histogram }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn kein_ersatz_fuer_unbekannte_typen(){
+        assert!(dequantize_preview(GgmlType::Unknown(100),&[1;32],32).is_empty());
+        assert!(dequantize_preview(GgmlType::Q4K,&[0;143],256).is_empty());
+    }
+    #[test]
+    fn nibble_reihenfolge(){
+        let mut roh=[0x98;18];roh[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        let v=dequantize_preview(GgmlType::Q4_0,&roh,32);
+        assert_eq!(&v[..16],&[0.;16]);assert_eq!(&v[16..],&[1.;16]);
+    }
+    #[test]
+    fn skalen_und_minima(){
+        let mut b=[0x32;144];
+        b[..4].copy_from_slice(&[0,60,0,60]);
+        b[4..16].copy_from_slice(&[2,0,0,0,3,0,0,0,0x54,0,0,0]);
+        let v=dequantize_preview(GgmlType::Q4K,&b,256);
+        assert_eq!((v[0],v[128]),(1.,3.));
+    }
 }

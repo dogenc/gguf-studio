@@ -159,6 +159,7 @@ impl<'a> Cursor<'a> {
             8 => Str(self.string()?),
             9 => {
                 let elem_ty = self.u32()?;
+                if elem_ty==9 {return Err(GgufError::BadValueType(elem_ty));}
                 let n = self.u64()? as usize;
                 let mut v = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
@@ -208,40 +209,53 @@ impl GgufFile {
             .and_then(GgufValue::as_u64)
             .unwrap_or(32);
 
-        let mut tensors = Vec::with_capacity(n_tensors as usize);
+        if !alignment.is_power_of_two() || alignment > (1<<30) || n_tensors > file_size/24 {
+            return Err(GgufError::Truncated(c.pos));
+        }
+        let mut tensors = Vec::with_capacity(n_tensors.min(65536) as usize);
         for _ in 0..n_tensors {
             let name = c.string()?;
             let n_dims = c.u32()? as usize;
+            if !(1..=4).contains(&n_dims) {return Err(GgufError::Truncated(c.pos));}
             let mut shape = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 shape.push(c.u64()?);
             }
             let dtype = GgmlType::from_u32(c.u32()?);
             let offset = c.u64()?;
-            let n_elem: u64 = shape.iter().product::<u64>().max(1);
+            let n_elem = shape.iter().try_fold(1u64,|a,&b|a.checked_mul(b)).filter(|&n|n>0).ok_or(GgufError::Truncated(c.pos))?;
             let (bn, bb) = dtype.block_layout();
-            let size_bytes = n_elem.div_ceil(bn as u64) * bb as u64;
+            let size_bytes = n_elem.div_ceil(bn as u64).checked_mul(bb as u64).ok_or(GgufError::Truncated(c.pos))?;
             tensors.push(TensorInfo { name, shape, dtype, offset, size_bytes });
         }
 
         let data_offset = (c.pos as u64).div_ceil(alignment) * alignment;
 
+        // Unbekannte Typen bleiben als rohe Bereiche bis zur nächsten Grenze sichtbar.
+        let mut grenzen:Vec<_>=tensors.iter().map(|t|t.offset).collect();
+        grenzen.push(file_size.saturating_sub(data_offset));
+        grenzen.sort_unstable();
+        for t in &mut tensors {
+            let end = grenzen.get(grenzen.partition_point(|&v|v<=t.offset)).copied().ok_or(GgufError::Truncated(c.pos))?;
+            if matches!(t.dtype,GgmlType::Unknown(_)){ t.size_bytes=end-t.offset; }
+            if t.size_bytes>end-t.offset || end>file_size.saturating_sub(data_offset) {return Err(GgufError::Truncated(c.pos));}
+        }
         Ok(Self { path, version, metadata, tensors, alignment, data_offset, file_size, mmap })
     }
 
     /// Rohbytes eines Tensor-Ausschnitts — Zero-Copy-Slice ins Mapping.
     pub fn tensor_bytes(&self, t: &TensorInfo, rel_offset: u64, len: usize) -> Result<&[u8]> {
-        let start = (self.data_offset + t.offset + rel_offset) as usize;
+        let start = self.data_offset.checked_add(t.offset).and_then(|v|v.checked_add(rel_offset)).ok_or(GgufError::Truncated(usize::MAX))? as usize;
         let len = len.min(t.size_bytes.saturating_sub(rel_offset) as usize);
         self.mmap
-            .get(start..start + len)
+            .get(start..start.saturating_add(len))
             .ok_or(GgufError::Truncated(start))
     }
 
     /// Beliebiger Dateiausschnitt (für Hex-Viewer). Zero-Copy.
     pub fn raw_bytes(&self, offset: u64, len: usize) -> &[u8] {
         let start = (offset as usize).min(self.mmap.len());
-        let end = (start + len).min(self.mmap.len());
+        let end = start.saturating_add(len).min(self.mmap.len());
         &self.mmap[start..end]
     }
 

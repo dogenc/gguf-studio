@@ -2,6 +2,10 @@
 //! Docking-UI (egui_dock) mit modularen Panels: Bibliothek, GGUF Explorer,
 //! Tensor-Browser, Quant-Analyzer, Hex-Viewer, Modelfile-Editor, Chat/Test.
 
+mod direkt;
+mod scan;
+
+mod labor;
 mod backup;
 mod panels;
 mod plugin;
@@ -31,7 +35,7 @@ fn main() -> eframe::Result<()> {
         "GGUF Studio",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            labor::design(&cc.egui_ctx);
             Ok(Box::new(StudioApp::new()))
         }),
     )
@@ -43,6 +47,7 @@ struct StudioApp {
     registry: PluginRegistry,
     splash: Splash,
     transitioned: bool,
+    fokus: bool,
 }
 
 impl StudioApp {
@@ -60,6 +65,7 @@ impl StudioApp {
             registry: plugin::builtin_registry(),
             splash: Splash::new(),
             transitioned: false,
+            fokus: true,
         }
     }
 
@@ -95,9 +101,18 @@ impl eframe::App for StudioApp {
         }
 
         self.state.poll_async(ctx);
+        self.state.labor.aktualisieren(ctx);
+        if let Some(path)=ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+            self.state.open_path(path);
+            self.fokus=true;
+        }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
+                ui.label(egui::RichText::new("GGUF  /  STUDIO").strong().monospace().color(egui::Color32::from_rgb(54,181,164)));
+                ui.selectable_value(&mut self.fokus,true,"Gewichtslabor");
+                ui.selectable_value(&mut self.fokus,false,"Werkbank");
+                ui.separator();
                 ui.menu_button("Datei", |ui| {
                     if ui.button("GGUF öffnen…  (Strg+O)").clicked() {
                         self.state.open_file_dialog();
@@ -115,14 +130,15 @@ impl eframe::App for StudioApp {
                     }
                 });
                 ui.menu_button("Ansicht", |ui| {
-                    if ui.button("Dark Mode").clicked() { ctx.set_visuals(egui::Visuals::dark()); }
-                    if ui.button("Light Mode").clicked() { ctx.set_visuals(egui::Visuals::light()); }
+                    if ui.button("Dunkel").clicked() { labor::design(ctx); }
+                    if ui.button("Hell").clicked() { ctx.set_visuals(egui::Visuals::light()); }
                 });
                 ui.menu_button("Fenster", |ui| {
                     for id in self.registry.ids().collect::<Vec<_>>() {
                         let title = self.registry.by_id(id).map(|p| p.title()).unwrap_or(id);
                         let mut open = self.is_panel_open(id);
                         if ui.checkbox(&mut open, title).clicked() {
+                            self.fokus=false;
                             if open {
                                 self.open_panel(id);
                             } else if let Some(tab) = self.dock.find_tab(&id) {
@@ -133,7 +149,7 @@ impl eframe::App for StudioApp {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(self.state.status_line());
+                    ui.add(egui::Label::new(self.state.status_line()).truncate());
                 });
             });
         });
@@ -142,10 +158,15 @@ impl eframe::App for StudioApp {
             self.state.open_file_dialog();
         }
 
+        if self.fokus {
+            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.)).show(ctx,|ui|labor::zeigen(ui,&mut self.state));
+        }else{
         DockArea::new(&mut self.dock)
             .show(ctx, &mut panels::PanelViewer { state: &mut self.state, registry: &self.registry });
 
+        }
         if let Some(id) = self.state.jump_to_panel.take() {
+            self.fokus=false;
             self.open_panel(id);
         }
     }
