@@ -40,6 +40,7 @@ impl ArchConfig {
         let n_head = meta_u64(file, &name, "attention.head_count")
             .ok_or_else(|| anyhow!("{name}.attention.head_count fehlt"))?;
         let n_head_kv = meta_u64(file, &name, "attention.head_count_kv").unwrap_or(n_head);
+        anyhow::ensure!((1..=1048576).contains(&n_embd) && n_head>0 && n_head_kv>0 && n_head%n_head_kv==0 && n_embd%n_head==0 && (n_embd/n_head)%2==0,"Nicht unterstützte Attention-Dimensionen");
         let n_ff = meta_u64(file, &name, "feed_forward_length").unwrap_or(n_embd * 4);
         let n_vocab = file.metadata.get("tokenizer.ggml.tokens")
             .and_then(|v| match v { GgufValue::Array(a) => Some(a.len() as u64), _ => None })

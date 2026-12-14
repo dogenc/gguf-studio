@@ -34,7 +34,7 @@ impl egui_dock::TabViewer for PanelViewer<'_> {
 }
 
 pub(crate) fn human_bytes(b: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b as f64;
     let mut i = 0;
     while v >= 1024.0 && i < U.len() - 1 { v /= 1024.0; i += 1; }
@@ -42,13 +42,22 @@ pub(crate) fn human_bytes(b: u64) -> String {
 }
 
 pub(crate) fn library(ui: &mut egui::Ui, s: &mut AppState) {
+    let vram_used: u64 = s.running.iter().map(|r| r.size_vram).sum();
     ui.horizontal(|ui| {
         ui.heading("Ollama-Modelle");
         if ui.button("⟳").clicked() { s.refresh_models(); }
+        ui.separator();
+        ui.label(RichText::new(format!("VRAM belegt: {}", human_bytes(vram_used))).strong());
+        ui.label(RichText::new(format!("{} geladen", s.running.len())).weak());
     });
     ui.separator();
     egui::ScrollArea::vertical().show(ui, |ui| {
         for m in s.models.clone() {
+            let loaded = s
+                .running
+                .iter()
+                .find(|r| r.name == m.name || r.model == m.name)
+                .cloned();
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&m.name).strong());
@@ -60,8 +69,24 @@ pub(crate) fn library(ui: &mut egui::Ui, s: &mut AppState) {
                     if !m.details.quantization_level.is_empty() { ui.label(format!("Quant: {}", m.details.quantization_level)); }
                 });
                 ui.horizontal(|ui| {
+                    match &loaded {
+                        Some(r) if r.size_vram > 0 => {
+                            ui.label(RichText::new(format!("VRAM: {}", human_bytes(r.size_vram))).strong());
+                        }
+                        Some(_) => {
+                            ui.label(RichText::new("geladen (CPU/RAM)").weak());
+                        }
+                        None => {
+                            ui.label(RichText::new("nicht geladen").weak());
+                        }
+                    }
+                    if loaded.is_some() && ui.small_button("Aus VRAM entladen").clicked() {
+                        s.unload_model(&m.name);
+                    }
+                });
+                ui.horizontal(|ui| {
                     if ui.small_button("Im Chat testen").clicked() { s.chat_model = m.name.clone(); }
-                    if ui.small_button("Im GGUF Explorer öffnen").clicked() {
+                    if ui.small_button("Lokal analysieren").clicked() {
                         s.open_ollama_model(&m.name);
                     }
                 });
@@ -137,7 +162,7 @@ pub(crate) fn tensors(ui: &mut egui::Ui, s: &mut AppState) {
                 ui.monospace(human_bytes(t.size_bytes));
                 ui.monospace(format!("{:#x}", t.offset));
                 if ui.small_button("Hex").clicked() {
-                    s.hex_goto = format!("{:x}", g.data_offset + t.offset);
+                    s.jump_to_hex(g.data_offset + t.offset);
                 }
                 ui.end_row();
             }
@@ -378,9 +403,12 @@ pub(crate) fn hex(ui: &mut egui::Ui, s: &mut AppState) {
                 egui::Color32::YELLOW,
                 format!("{} ungespeicherte Änderung(en)", h.pending_change_count()),
             );
-            if ui.button("Speichern (mit Backup)").clicked() {
+            if ui.add_enabled(!s.labor.beschaeftigt() && !s.forward_running,egui::Button::new("Speichern (mit Backup)")).on_disabled_hover_text("Zuerst laufende Berechnung oder Tensorprüfung beenden.").clicked() {
                 new_status = Some(match h.commit(&backup::binary_backup_dir()) {
-                    Ok(Some(bak)) => format!("Gespeichert. Backup: {}", bak.display()),
+                    Ok(Some(bak)) => {
+                        s.labor=Default::default();
+                        format!("Gespeichert. Bei Headeränderungen Datei neu öffnen. Backup: {}", bak.display())
+                    },
                     Ok(None) => return,
                     Err(e) => format!("Speichern fehlgeschlagen: {e}"),
                 });
@@ -470,7 +498,7 @@ fn parameter_help(param: &str) -> &'static str {
     match param {
         "temperature" => "Steuert die Zufälligkeit der Wortwahl. Niedrig (z. B. 0.1) = das Modell \
             wählt fast immer das wahrscheinlichste nächste Wort → sehr vorhersehbare, 'trockene' \
-            Antworten. Hoch (z. B. 1.2) = auch unwahrschein­lichere Wörter kommen öfter zum Zug → \
+            Antworten. Hoch (z. B. 1.2) = auch unwahrscheinlichere Wörter kommen öfter zum Zug → \
             kreativere, aber auch fehleranfälligere Antworten. Standard meist 0.7-0.8.",
         "top_p" => "'Nucleus Sampling': das Modell wählt das nächste Wort nur aus der kleinsten \
             Gruppe von Kandidaten, deren Wahrscheinlichkeiten zusammen mindestens top_p ergeben \
@@ -693,7 +721,7 @@ pub(crate) fn chat(ui: &mut egui::Ui, s: &mut AppState) {
             }
             if !has_gguf {
                 ui.label(RichText::new(
-                    "Öffne zuerst die GGUF-Datei dieses Modells (Bibliothek → „Im GGUF Explorer öffnen“)."
+                    "Öffne zuerst die GGUF-Datei dieses Modells (Bibliothek → „Lokal analysieren“)."
                 ).weak().small());
             }
         });
@@ -899,6 +927,37 @@ pub(crate) fn forward_panel(ui: &mut egui::Ui, s: &mut AppState) {
         }
     });
 
+    // RAM-Schutz: Bedarf vor dem Start anzeigen und mit dem freien
+    // Systemspeicher vergleichen. Die Zeichenzahl ist die Obergrenze der
+    // Tokenzahl, deshalb ist die Schätzung bewusst konservativ.
+    if let Some(g) = &s.gguf {
+        let max_tokens = s.forward_prompt.chars().count().max(1);
+        if let Ok(est) = inference::estimate_memory(g, max_tokens, s.forward_n_layers) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!(
+                    "RAM-Schutz: max. {max_tokens} Tokens → ca. {} Bedarf (davon {} Reserve). \
+                     Gewichte werden zeilenweise entpackt, nie als ganze Matrix.",
+                    human_bytes(est.total_bytes),
+                    human_bytes(est.reserve_bytes),
+                )).weak().small());
+                match s.available_ram {
+                    Some(avail) if est.total_bytes <= avail => {
+                        ui.label(RichText::new(format!("Verfügbar: {}.", human_bytes(avail))).weak().small());
+                    }
+                    Some(avail) => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            format!("Verfügbar: {} — zu wenig, der Lauf wird abgelehnt.", human_bytes(avail)),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("Freier RAM nicht ermittelbar.").weak().small());
+                    }
+                }
+            });
+        }
+    }
+
     if let Some(err) = &s.forward_error {
         ui.colored_label(egui::Color32::LIGHT_RED, err);
     }
@@ -983,9 +1042,7 @@ pub(crate) fn forward_panel(ui: &mut egui::Ui, s: &mut AppState) {
 pub(crate) fn forward_log_panel(ui: &mut egui::Ui, s: &mut AppState) {
     ui.heading("Live-Ausführungslog");
     ui.label(RichText::new(
-        "Jeder tatsächliche Datei-Lesezugriff während des letzten Forward-Pass-Laufs, in exakt \
-         der Reihenfolge, in der er stattgefunden hat — unabhängig davon, was du eingegeben hast. \
-         Das ist keine Simulation: jede Zeile entspricht einem echten mmap-Zugriff auf die Datei."
+        "Logische Tensorbereiche des Forward-Passes. Projektionen werden pro Matrix zusammengefasst. Das Betriebssystem verwaltet die physischen Lesezugriffe."
     ).weak().small());
     ui.separator();
 
@@ -997,8 +1054,8 @@ pub(crate) fn forward_log_panel(ui: &mut egui::Ui, s: &mut AppState) {
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} Lesezugriffe", s.forward_log.len())).strong());
-        ui.label(format!("· {} gelesen", human_bytes(s.forward_log_bytes)));
+        ui.label(RichText::new(format!("{} Bereiche", s.forward_log.len())).strong());
+        ui.label(format!("· {} adressiert", human_bytes(s.forward_log_bytes)));
         if let Some(d) = s.forward_duration {
             ui.label(format!("· {:.1} ms", d.as_secs_f64() * 1000.0));
         }

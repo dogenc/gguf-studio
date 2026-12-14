@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  PUSH_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+jobs:
+  windows-release:
+    name: Windows EXE & GitHub release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+
+      - name: Cache cargo and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release EXE
+        run: cargo build --release
+
+      - name: Pack EXE and checksum
+        shell: pwsh
+        run: |
+          $tag = $env:PUSH_TAG
+          if (-not $tag) {
+            $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+            $version = ($meta.packages | Where-Object { $_.name -eq "gguf-studio" } | Select-Object -First 1).version
+            $tag = "v$version"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $version = $tag.TrimStart("v")
+          $name = "gguf-studio-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/release/gguf-studio.exe" "dist/$name/gguf-studio.exe"
+          $hash = (Get-FileHash "dist/$name/gguf-studio.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  gguf-studio.exe" | Set-Content "dist/$name/SHA256SUMS.txt" -Encoding ascii
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $tag.TrimStart("v")
+          $zip = "dist/gguf-studio-$version-windows-x86_64.zip"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title "GGUF Studio $version" --generate-notes --target $env:GITHUB_SHA
+          }
