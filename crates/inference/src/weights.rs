@@ -9,7 +9,7 @@ use gguf_core::{dequant, GgufFile, TensorInfo};
 /// Typen, die `dequant::dequantize_exact` vollständig entschlüsselt — Text
 /// für Fehlermeldungen.
 pub const SUPPORTED_TYPES: &str =
-    "F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, Q8_K";
+    "F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, Q8_K, IQ4_NL, IQ4_XS";
 
 pub struct Weights<'a> {
     file: &'a GgufFile,

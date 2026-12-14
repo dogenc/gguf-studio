@@ -5,8 +5,7 @@
 //!
 //! [`dequantize_exact`] wird vom Forward-Pass benutzt: es liefert nur dann
 //! Werte, wenn der Typ einen exakten Dekoder nach dem llama.cpp/ggml-Layout
-//! hat. Die Vorschau (`dequantize_preview`) darf für seltene Typen weiterhin
-//! eine grobe Näherung zeigen.
+//! hat. Die Vorschau bleibt bei Typen ohne Decoder leer.
 
 use crate::GgmlType;
 use anyhow::{bail, Result};
@@ -24,9 +23,7 @@ pub struct TensorStats {
 }
 
 /// Dequantisiert höchstens `max_elements` Werte ab Blockindex 0 eines Tensors.
-/// Liefert leeren Vec bei unbekanntem Typ oder leerem Slice. Für Typen ohne
-/// exakten Dekoder ist das Ergebnis eine grobe Näherung (nur für die
-/// Wertevorschau gedacht, nicht für die Inferenz).
+/// Liefert bei fehlendem Decoder oder leerer Eingabe keine Werte.
 pub fn dequantize_preview(dtype: GgmlType, raw: &[u8], max_elements: usize) -> Vec<f32> {
     let (block_n, block_bytes) = dtype.block_layout();
     if block_bytes == 0 || block_n == 0 || raw.is_empty() {
@@ -48,7 +45,7 @@ pub fn dequantize_preview(dtype: GgmlType, raw: &[u8], max_elements: usize) -> V
 }
 
 /// Echter Dekoder für die Typen, deren Blocklayout hier vollständig
-/// nachgebildet ist. Andere Typen (Q8_1, IQ-Quant, Q4_1/Q5_0/…)
+/// nachgebildet ist. Andere Typen (z. B. Q8_1, IQ2_XS)
 /// würden sonst falsche Zahlen liefern.
 pub fn has_exact_decoder(dtype: GgmlType) -> bool {
     use GgmlType::*;
@@ -63,12 +60,12 @@ pub fn has_exact_decoder(dtype: GgmlType) -> bool {
             | I64
             | Q2K
             | Q3K
-            | Q4_0
+            | Q4_0 | Q4_1 | Q5_0 | Q5_1
             | Q4K
             | Q5K
             | Q6K
             | Q8_0
-            | Q8K
+            | IQ4XS | IQ4NL | Q8K
     )
 }
 
@@ -86,8 +83,8 @@ pub fn dequantize_exact_into(
     if !has_exact_decoder(dtype) {
         bail!(
             "Quantisierungstyp {dtype:?} wird im Forward-Pass noch nicht exakt entpackt. \
-             Unterstützt sind F32, F16, BF16, F64, I8–I64, Q2_K, Q3_K, Q4_0, Q4_K, Q5_K, \
-             Q6_K, Q8_0 und Q8_K."
+             Unterstützt sind F32, F16, BF16, F64, I8–I64, Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, \
+             Q6_K, Q8_0, Q8_K, IQ4_NL und IQ4_XS."
         );
     }
     let (block_n, block_bytes) = dtype.block_layout();
@@ -145,15 +142,34 @@ fn decode_block(dtype: GgmlType, block: &[u8], out: &mut Vec<f32>) {
         Q4K => decode_q4_k(block, out),
         Q5K => decode_q5_k(block, out),
         Q6K => decode_q6_k(block, out),
-        Q8K => decode_q8_k(block, out),
-        // Seltene K-/IQ-Quants: grobe Rohbyte-Anzeige als normalisierte
-        // Approximation für die Vorschau. `dequantize_exact_into` lehnt
-        // diese Typen ab, damit der Forward-Pass keine falschen Zahlen zeigt.
-        _ => {
-            for &b in block {
-                out.push((b as f32 - 128.0) / 128.0);
+        IQ4NL | IQ4XS => {
+            const STUFEN:[i8;16]=[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113];
+            let d=f16::from_le_bytes([block[0],block[1]]).to_f32();
+            let xs=dtype==IQ4XS;
+            let daten=&block[if xs {8}else{2}..];
+            for (j,paket) in daten.as_chunks::<16>().0.iter().enumerate(){
+                let faktor=if xs {
+                    let lo=(block[4+j/2]>>(4*(j%2)))&15;
+                    let hi=(block[2+j/4]>>(2*(j%4)))&3;
+                    d*((lo|(hi<<4)) as i32-32) as f32
+                }else{d};
+                for verschiebung in [0,4]{
+                    for &byte in paket {out.push(faktor*STUFEN[((byte>>verschiebung)&15) as usize] as f32);}
+                }
             }
         }
+        Q8K => decode_q8_k(block, out),
+        Q4_1 | Q5_0 | Q5_1 => {
+            let d = f16::from_le_bytes([block[0],block[1]]).to_f32();
+            let min = if dtype == Q5_0 {-16.0*d} else {f16::from_le_bytes([block[2],block[3]]).to_f32()};
+            let start = block.len()-16;
+            let high = if dtype == Q4_1 {0} else {u32::from_le_bytes(block[start-4..start].try_into().unwrap())};
+            for i in 0..32 {
+                let nibble = (block[start+i%16] >> (4*(i/16))) & 15;
+                out.push((nibble as u32 | (((high>>i)&1)<<4)) as f32 * d + min);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -405,11 +421,8 @@ fn decode_q4_0(block: &[u8], out: &mut Vec<f32>) {
         return;
     }
     let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
-    for &byte in &block[2..18] {
-        let lo = (byte & 0x0F) as i32 - 8;
-        let hi = ((byte >> 4) & 0x0F) as i32 - 8;
-        out.push(lo as f32 * scale);
-        out.push(hi as f32 * scale);
+    for i in 0..32 {
+        out.push((((block[2+i%16] >> (4*(i/16))) & 15) as i32 - 8) as f32 * scale);
     }
 }
 
@@ -647,13 +660,36 @@ mod tests {
 
     #[test]
     fn exact_decoder_rejects_unsupported_types() {
-        let err = dequantize_exact(GgmlType::Q5_0, &[0u8; 22], 32).unwrap_err();
-        assert!(err.to_string().contains("Q5_0"));
+        let err = dequantize_exact(GgmlType::Q8_1, &[0u8; 36], 32).unwrap_err();
+        assert!(err.to_string().contains("Q8_1"));
     }
 
     #[test]
     fn exact_decoder_rejects_short_input() {
         let err = dequantize_exact(GgmlType::Q4K, &[0u8; 8], 256).unwrap_err();
         assert!(err.to_string().contains("Rohdaten"));
+    }
+}
+#[cfg(test)]
+mod blocktests{
+    use super::*;
+    #[test]
+    fn kein_ersatz_fuer_unbekannte_typen(){
+        assert!(dequantize_preview(GgmlType::Unknown(100),&[1;32],32).is_empty());
+        assert!(dequantize_preview(GgmlType::Q4K,&[0;143],256).is_empty());
+    }
+    #[test]
+    fn nibble_reihenfolge(){
+        let mut roh=[0x98;18];roh[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        let v=dequantize_preview(GgmlType::Q4_0,&roh,32);
+        assert_eq!(&v[..16],&[0.;16]);assert_eq!(&v[16..],&[1.;16]);
+    }
+    #[test]
+    fn skalen_und_minima(){
+        let mut b=[0x32;144];
+        b[..4].copy_from_slice(&[0,60,0,60]);
+        b[4..16].copy_from_slice(&[2,0,0,0,3,0,0,0,0x54,0,0,0]);
+        let v=dequantize_preview(GgmlType::Q4K,&b,256);
+        assert_eq!((v[0],v[128]),(1.,3.));
     }
 }

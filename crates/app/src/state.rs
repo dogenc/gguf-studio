@@ -27,6 +27,8 @@ pub struct AppState {
     rx: mpsc::Receiver<AsyncMsg>,
     pub ollama: OllamaClient,
 
+    pub einstieg:crate::labor::Einstieg,
+    pub labor:crate::labor::Labor,
     pub models: Vec<ModelSummary>,
     pub running: Vec<RunningModel>,
     /// Aktuell freier Systemspeicher in Bytes — Grundlage für den
@@ -100,6 +102,8 @@ impl AppState {
         let mut s = Self {
             rt, tx, rx,
             ollama: OllamaClient::local(),
+            einstieg:Default::default(),
+            labor:Default::default(),
             models: Vec::new(),
             running: Vec::new(),
             available_ram: crate::memory::available_bytes(),
@@ -199,7 +203,35 @@ impl AppState {
         }
     }
 
-    pub fn open_path(&mut self, path: PathBuf) {
+    pub fn open_path(&mut self, path:PathBuf){
+        if self.forward_running || self.einstieg.laden || self.hex.as_ref().is_some_and(|h|h.has_pending_changes()){
+            self.status="Bitte laufenden Vorgang beenden oder Hex-Änderungen sichern.".into();
+            return
+        }
+        self.gguf=None;
+        self.hex_edit_mode=false;self.quant_selected=None;self.hex_pending_jump=false;
+        self.hex=None;
+        self.compare_gguf=None;
+        self.compare_diff=None;
+        self.forward_result=None;
+        self.forward_log.clear();
+        self.forward_log_bytes=0;
+        self.forward_error=None;
+        self.selected_tensor=None;
+        self.labor=Default::default();
+        self.einstieg=crate::labor::Einstieg::oeffnen(path);
+        self.status="Lese Modellverzeichnis …".into();
+    }
+
+    pub fn details(&mut self, path: PathBuf) {
+        if self.einstieg.laden{return}
+        if self.hex.as_ref().is_some_and(|h|h.has_pending_changes())||self.forward_running {self.status="Erst Änderungen sichern oder Berechnung beenden.".into();return}
+        if self.einstieg.pfad.as_ref()!=Some(&path){
+            self.open_path(path);
+            self.status="Modell im Bereich „Modell ansehen“ geöffnet.".into();
+            return
+        }
+        self.einstieg.laden=true;
         let tx = self.tx.clone();
         self.status = format!("Parse {}…", path.display());
         self.rt.spawn(async move {
@@ -424,17 +456,19 @@ impl AppState {
                     }
                     self.models = m;
                 }
-                AsyncMsg::Models(Err(e)) => self.status = format!("Ollama: {e}"),
+                AsyncMsg::Models(Err(_)) => if self.einstieg.pfad.is_none(){self.status="Lokale Analyse bereit · Ollama nicht verbunden".into()},
                 AsyncMsg::Running(Ok(r)) => self.running = r,
                 AsyncMsg::Running(Err(_)) => self.running.clear(),
                 AsyncMsg::FileOpened(Ok((g, h))) => {
                     self.status = "Datei geladen".into();
+                    self.einstieg.laden=false;
+                    self.einstieg.details=true;
                     self.gguf = Some(g);
                     self.hex = Some(h);
                     self.selected_tensor = None;
                     self.recompute_diff();
                 }
-                AsyncMsg::FileOpened(Err(e)) => self.status = format!("Fehler: {e}"),
+                AsyncMsg::FileOpened(Err(e)) => {self.einstieg.laden=false;self.status = format!("Fehler: {e}")},
                 AsyncMsg::CompareFileOpened(Ok(g)) => {
                     self.status = "Vergleichsdatei geladen".into();
                     self.compare_gguf = Some(g);
@@ -470,7 +504,8 @@ impl AppState {
             }
             self.ram_checked_at = Instant::now();
         }
-        if self.chat_running || self.forward_running {
+        self.einstieg.poll(ctx,&mut self.status);
+        if self.chat_running || self.forward_running || self.einstieg.laden {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
