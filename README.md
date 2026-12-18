@@ -1,15 +1,19 @@
 <div align="center">
 
-![GGUF Studio](docs/screenshots/logo.png)
-
-# GGUF Studio
+<h1 align="center">
+  <img src="docs/readme/banner.png" width="100%" alt="GGUF Studio · DGKN@Labs">
+</h1>
 
 **Große KI-Modelle auch auf kleinen PCs verstehen.**
 
-[![Windows](https://img.shields.io/badge/Windows_x64-Download-32cfb2)](https://github.com/dogenc/gguf-studio/releases/tag/v0.3.0)
-[![Rust](https://img.shields.io/badge/Rust-1.95%2B-263347?logo=rust)](https://www.rust-lang.org/)
-[![CI](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml/badge.svg?branch=release/v0.3.0)](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml)
-[![Lizenz](https://img.shields.io/badge/Lizenz-MIT%20oder%20Apache--2.0-263347)](#lizenz)
+<p align="center">
+  <a href="Cargo.toml"><img src="docs/readme/version.svg" alt="VERSION 0.3.0"></a>
+  <a href="https://www.rust-lang.org/"><img src="docs/readme/language.svg" alt="Rust 1.95+"></a>
+  <a href="https://github.com/dogenc/gguf-studio/releases/tag/v0.3.0"><img src="docs/readme/download.svg" alt="WIN x64 Download"></a>
+  <a href="#lizenz"><img src="docs/readme/license.svg" alt="MIT / Apache-2.0"></a>
+</p>
+
+[![CI](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dogenc/gguf-studio/actions/workflows/ci.yml)
 
 [Erste Schritte](#erste-schritte) · [Speicher](#wie-große-modelle-auf-kleine-rechner-passen) · [Direktchat](#direktchat-einrichten) · [Prüfprotokoll](docs/PRUEFUNG.md)
 
